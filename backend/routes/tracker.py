@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from fastapi import APIRouter, HTTPException, BackgroundTasks
 from services import instagram_service as ig

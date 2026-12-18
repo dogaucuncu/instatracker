@@ -32,8 +32,8 @@
 
 ### Gereksinimler
 
-- **Python 3.14** (en az 3.11; Pillow 13 ve instagrapi 3.2 bunu istiyor) → [python.org](https://python.org/downloads)
-- **pip** (Python ile birlikte gelir)
+- **Windows** ve internet bağlantısı (yalnızca ilk çalıştırmada)
+- Python kurmanıza **gerek yok**: `start.bat`, [uv](https://docs.astral.sh/uv/) ile Python 3.14'ü ve bağımlılıkları kendisi kurar
 
 ### Windows — Tek Tıkla Başlat
 
@@ -42,11 +42,17 @@ start.bat dosyasına çift tıklayın.
 ```
 
 `start.bat` otomatik olarak:
-1. Python 3.14'ü kontrol eder
-2. Gerekli tüm kütüphaneleri yükler
+1. uv yoksa bir kez kurar (elle kurmak isterseniz: `winget install astral-sh.uv`)
+2. Python 3.14'ü ve `backend/requirements.txt`'teki **sabit sürümleri** kurar. Bunlar önbelleğe alınır, sonraki açılışlar bir saniyenin altında sürer ve internet gerektirmez
 3. Sunucuyu başlatır ve tarayıcıyı açar
 
-### Manuel Kurulum (Linux / macOS / Windows)
+Norton gibi HTTPS trafiğini yeniden imzalayan bir antivirüs varsa ek ayar gerekmez: `start.bat` uv'ye Windows sertifika deposuna güvenmesini söyler (`UV_SYSTEM_CERTS=1`), sertifika doğrulaması açık kalır.
+
+Bağımlılık sürümünü yükseltmek için `backend/requirements.txt`'teki satırı değiştirmeniz yeterli; `start.bat` bir sonraki açılışta yeni sürümü kurar.
+
+### Manuel Kurulum (uv olmadan; Linux / macOS / Windows)
+
+Python 3.14 (en az 3.11; Pillow 13 ve instagrapi 3.2 bunu istiyor) gerekir.
 
 ```bash
 # 1. Repoyu klonla
@@ -94,6 +100,8 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8000
 4. **Aksiyon Al** — "Hâlâ Takip Ediyorsunuz" rozeti olanları tek tıkla takipten çıkar
 
 ### Terminal (CLI) Kullanımı
+
+Aşağıdaki komutlar Manuel Kurulum'daki sanal ortamı varsayar. uv ile çalıştırmak için `python cli.py ...` yerine `uv run --no-project --python 3.14 --with-requirements requirements.txt -- python cli.py ...` yazın.
 
 ```bash
 cd backend

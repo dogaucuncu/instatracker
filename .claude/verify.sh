@@ -17,6 +17,20 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
+# Preferred: uv builds (and caches) an environment with exactly the versions
+# pinned in requirements-dev.txt on Python 3.14, the same way start.bat runs the
+# app, so the suite never runs against whatever happens to be installed in some
+# interpreter. UV_SYSTEM_CERTS makes uv trust the OS certificate store, which is
+# where Norton puts the root it re-signs HTTPS with.
+if command -v uv >/dev/null 2>&1; then
+  cd backend || exit 1
+  export UV_SYSTEM_CERTS=1
+  exec uv run --quiet --no-project --python 3.14 \
+    --with-requirements requirements-dev.txt -- python -m pytest tests -q
+fi
+
+# Without uv: fall back to an interpreter that already has pytest installed.
+
 # pytest is a development dependency (backend/requirements-dev.txt), so it may
 # live in a virtual environment someone added, or in the Python 3.14 that
 # start.bat uses. Take the first interpreter that can actually import it.
@@ -48,7 +62,7 @@ fi
 
 if [ -z "$INTERPRETER" ]; then
   echo "pytest bulunamadı, bu yüzden hiçbir test çalıştırılmadı." >&2
-  echo "Kur:  py -3.14 -m pip install -r backend/requirements-dev.txt --trusted-host pypi.org --trusted-host files.pythonhosted.org" >&2
+  echo "En kolayı uv'yi kurmak (winget install astral-sh.uv); bu betik onu bulunca gerisini kendisi yapar." >&2
   exit 1
 fi
 

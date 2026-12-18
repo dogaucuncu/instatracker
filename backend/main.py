@@ -1,5 +1,6 @@
 import sys
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 # Add backend dir to path
@@ -24,6 +25,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ── Startup ───────────────────────────────────────────────────────────────────
+# FastAPI deprecated @app.on_event("startup") in favour of a lifespan handler.
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info("Initializing database...")
+    db.init_db()
+    logger.info("Database ready.")
+    logger.info("%s v%s started!", APP_NAME, APP_VERSION)
+    yield
+
+
 # ── App ───────────────────────────────────────────────────────────────────────
 # OpenAPI docs disabled — this is a local-only personal tool,
 # no need to expose interactive API documentation.
@@ -34,6 +46,7 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=lifespan,
 )
 
 # ── Security Headers Middleware ───────────────────────────────────────────────
@@ -100,12 +113,3 @@ if FRONTEND_DIR.exists():
         if requested.exists() and requested.is_file():
             return FileResponse(str(requested))
         return FileResponse(str(FRONTEND_DIR / "index.html"))
-
-
-# ── Startup ───────────────────────────────────────────────────────────────────
-@app.on_event("startup")
-def startup():
-    logger.info("Initializing database...")
-    db.init_db()
-    logger.info("Database ready.")
-    logger.info("%s v%s started!", APP_NAME, APP_VERSION)

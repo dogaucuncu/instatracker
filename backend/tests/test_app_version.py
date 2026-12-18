@@ -1,6 +1,6 @@
 """App-build handling regression tests.
 
-Run from the backend directory:  py -3.14 -m pytest tests -q
+Run with:  bash .claude/verify.sh  (from the repository root)
 They use a throwaway session file and never touch the network.
 """
 import json

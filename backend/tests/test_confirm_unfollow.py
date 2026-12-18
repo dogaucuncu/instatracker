@@ -1,6 +1,6 @@
 """confirms_unfollow: Instagram's answer, or an honest "don't know".
 
-Run from the backend directory:  py -3.14 -m pytest tests -q
+Run with:  bash .claude/verify.sh  (from the repository root)
 A stub stands in for the client, so nothing touches the network.
 """
 import sys

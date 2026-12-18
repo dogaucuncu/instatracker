@@ -1,6 +1,6 @@
 """Scan-logic regression tests.
 
-Run from the backend directory:  py -3.14 -m pytest tests -q
+Run with:  bash .claude/verify.sh  (from the repository root)
 These use a throwaway SQLite file and a stubbed Instagram layer, so they never
 touch the network or the real database.
 """

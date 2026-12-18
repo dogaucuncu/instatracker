@@ -98,8 +98,9 @@ IG_HARDWARE = {
 #
 # So they are not written here at all: they are read from instagrapi, which
 # ships the build it is actually tested against and bumps it every release.
-# That makes the build impossible to mismatch, and `pip install -r
-# requirements.txt` after a version bump is all that keeps it current.
+# That makes the build impossible to mismatch, and bumping instagrapi in
+# requirements.txt is all that keeps it current: start.bat (uv) installs the
+# new pin on its next run.
 try:
     from instagrapi import config as _ig_config
 

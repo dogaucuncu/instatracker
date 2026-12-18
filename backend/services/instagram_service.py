@@ -139,8 +139,8 @@ VERSION_REJECTED_MESSAGE = (
     "ediyor ama telefonundaki Instagram'la ilgisi yok. İki olasılık var: "
     "(1) kullanıcı adı veya şifre hatalı — önce bunu kontrol et; "
     "(2) instagrapi sürümü eskidi, bu durumda "
-    "`py -3.14 -m pip install -U instagrapi` ile güncelleyip sunucuyu "
-    "yeniden başlat."
+    "backend/requirements.txt içindeki instagrapi sürümünü PyPI'daki en "
+    "yenisine yükseltip start.bat ile yeniden başlat."
 )
 
 

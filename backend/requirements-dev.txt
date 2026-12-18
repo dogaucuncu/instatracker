@@ -1,11 +1,13 @@
 # Development-only dependencies. Not installed by start.bat, which keeps the
 # runtime install as small as what the app actually needs.
 #
-#   py -3.14 -m pip install -r backend/requirements-dev.txt --trusted-host pypi.org --trusted-host files.pythonhosted.org
+# Nothing to install by hand: .claude/verify.sh runs the suite with
 #
-# The --trusted-host flags are needed on this machine because Norton re-signs
-# HTTPS and pip verifies against certifi alone; see start.bat, which passes the
-# same flags for the runtime requirements.
+#   uv run --no-project --python 3.14 --with-requirements requirements-dev.txt -- python -m pytest tests -q
+#
+# from backend/, and uv builds and caches an environment with exactly these
+# pins. Set UV_SYSTEM_CERTS=1 on a machine where Norton re-signs HTTPS (verify.sh
+# and start.bat both do).
 
 -r requirements.txt
 

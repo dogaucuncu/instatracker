@@ -1,0 +1,4 @@
+# cmd.exe misparses batch files with LF line endings (labels and parenthesised
+# blocks can break), so check them out with CRLF on every machine regardless of
+# the local core.autocrlf setting. The repository itself keeps LF.
+*.bat text eol=crlf

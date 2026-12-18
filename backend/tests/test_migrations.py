@@ -2,7 +2,7 @@
 
 CREATE TABLE IF NOT EXISTS does nothing to a table that already exists, so a
 column added later reaches existing installs only through the migration in
-init_db(). Run from the backend directory:  py -3.14 -m pytest tests -q
+init_db(). Run with:  bash .claude/verify.sh  (from the repository root)
 """
 import sqlite3
 import sys

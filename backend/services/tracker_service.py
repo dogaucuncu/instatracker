@@ -153,11 +153,13 @@ def _run_scan() -> dict:
         _reject_empty_fetch("takip edilen", current_following, db.get_latest_following_snapshot_users)
 
         if is_first_scan:
-            db.save_follower_snapshot(scan_id, current_followers)
-            db.save_following_snapshot(scan_id, current_following)
-            db.sync_still_following(current_following_pks)
-            logger.info("[Scan %d] First scan — baseline created, no comparison possible yet.", scan_id)
-            db.complete_scan(scan_id, 0, 0)
+            # One transaction: the baseline and the finished scan row land together.
+            with db.transaction():
+                db.save_follower_snapshot(scan_id, current_followers)
+                db.save_following_snapshot(scan_id, current_following)
+                db.sync_still_following(current_following_pks)
+                logger.info("[Scan %d] First scan — baseline created, no comparison possible yet.", scan_id)
+                db.complete_scan(scan_id, 0, 0)
             return {
                 "scan_id": scan_id,
                 "status": "first_scan",
@@ -276,74 +278,79 @@ def _run_scan() -> dict:
 
         kept = [as_follower(u) for u in still_here + undecided + deferred]
         assumed_pks = frozenset(as_follower(u)["pk"] for u in undecided + deferred)
-        db.save_follower_snapshot(scan_id, current_followers + kept, assumed_pks=assumed_pks)
-        db.save_following_snapshot(scan_id, current_following)
+        # Everything from here to the finished scan row is one transaction
+        # (db.transaction): a crash or Ctrl+C in between stores none of it, and
+        # the next scan finds the same changes again instead of a snapshot
+        # whose events were never written.
+        with db.transaction():
+            db.save_follower_snapshot(scan_id, current_followers + kept, assumed_pks=assumed_pks)
+            db.save_following_snapshot(scan_id, current_following)
 
-        # Re-derive still_following for every past event: a single scan only
-        # meets the people who changed during it, so an old event would
-        # otherwise keep its original flag forever.
-        changed = db.sync_still_following(current_following_pks)
-        if changed:
-            logger.info("[Scan %d] Refreshed still_following on %d event(s)", scan_id, changed)
+            # Re-derive still_following for every past event: a single scan only
+            # meets the people who changed during it, so an old event would
+            # otherwise keep its original flag forever.
+            changed = db.sync_still_following(current_following_pks)
+            if changed:
+                logger.info("[Scan %d] Refreshed still_following on %d event(s)", scan_id, changed)
 
-        # Close departures for anyone who is back. Only people known to follow
-        # count: the undecided were not seen, so they cannot be said to have
-        # returned.
-        present_pks = current_follower_pks | {as_follower(u)["pk"] for u in still_here}
-        returned = db.sync_returned(present_pks)
-        if returned:
-            logger.info("[Scan %d] Closed %d departure event(s): back in the list", scan_id, returned)
+            # Close departures for anyone who is back. Only people known to follow
+            # count: the undecided were not seen, so they cannot be said to have
+            # returned.
+            present_pks = current_follower_pks | {as_follower(u)["pk"] for u in still_here}
+            returned = db.sync_returned(present_pks)
+            if returned:
+                logger.info("[Scan %d] Closed %d departure event(s): back in the list", scan_id, returned)
 
-        for user, event_type, status in departures:
-            pk = user.get("pk") or user.get("user_pk")
-            still_following = pk in current_following_pks
-            # Skip if an identical event was already recorded today.
-            if db.event_exists_today(pk, event_type):
-                continue
-            db.save_event(
-                user_pk=pk,
-                username=user["username"],
-                full_name=user.get("full_name", ""),
-                profile_pic_url=user.get("profile_pic_url"),
-                event_type=event_type,
-                still_following=still_following,
-                details={"status_check": status},
-            )
-            events_created += 1
-            logger.info(
-                "[Scan %d] [%s] @%s | still_following=%s",
-                scan_id, event_type.upper(), user["username"], still_following
-            )
+            for user, event_type, status in departures:
+                pk = user.get("pk") or user.get("user_pk")
+                still_following = pk in current_following_pks
+                # Skip if an identical event was already recorded today.
+                if db.event_exists_today(pk, event_type):
+                    continue
+                db.save_event(
+                    user_pk=pk,
+                    username=user["username"],
+                    full_name=user.get("full_name", ""),
+                    profile_pic_url=user.get("profile_pic_url"),
+                    event_type=event_type,
+                    still_following=still_following,
+                    details={"status_check": status},
+                )
+                events_created += 1
+                logger.info(
+                    "[Scan %d] [%s] @%s | still_following=%s",
+                    scan_id, event_type.upper(), user["username"], still_following
+                )
 
-        for pk in new_pks:
-            user = current_follower_map[pk]
-            if db.event_exists_today(pk, "new_follower"):
-                continue
-            db.save_event(
-                user_pk=pk,
-                username=user["username"],
-                full_name=user.get("full_name", ""),
-                profile_pic_url=user.get("profile_pic_url"),
-                event_type="new_follower",
-                still_following=pk in current_following_pks,
-            )
-            events_created += 1
+            for pk in new_pks:
+                user = current_follower_map[pk]
+                if db.event_exists_today(pk, "new_follower"):
+                    continue
+                db.save_event(
+                    user_pk=pk,
+                    username=user["username"],
+                    full_name=user.get("full_name", ""),
+                    profile_pic_url=user.get("profile_pic_url"),
+                    event_type="new_follower",
+                    still_following=pk in current_following_pks,
+                )
+                events_created += 1
 
-        # Dates first, then pruning: an event's window is found in the old
-        # snapshots, and once it is stored on the event they can go.
-        db.record_window_starts()
-        pruned = db.prune_snapshots(SNAPSHOTS_TO_KEEP)
-        if pruned:
-            logger.info("[Scan %d] Deleted %d old snapshot(s)", scan_id, pruned)
+            # Dates first, then pruning: an event's window is found in the old
+            # snapshots, and once it is stored on the event they can go.
+            db.record_window_starts()
+            pruned = db.prune_snapshots(SNAPSHOTS_TO_KEEP)
+            if pruned:
+                logger.info("[Scan %d] Deleted %d old snapshot(s)", scan_id, pruned)
 
-        # ── 6. Complete scan ───────────────────────────────────────────────
-        # Count what was recorded, not everyone the listing missed: the two
-        # differ whenever a check cleared someone or could not answer, and the
-        # history table is read as fact.
-        unconfirmed = len(still_here)
-        unverified = len(undecided)
-        lost_recorded = len(departures)
-        db.complete_scan(scan_id, len(new_pks), lost_recorded)
+            # ── 6. Complete scan ───────────────────────────────────────────────
+            # Count what was recorded, not everyone the listing missed: the two
+            # differ whenever a check cleared someone or could not answer, and the
+            # history table is read as fact.
+            unconfirmed = len(still_here)
+            unverified = len(undecided)
+            lost_recorded = len(departures)
+            db.complete_scan(scan_id, len(new_pks), lost_recorded)
 
         message = (
             f"Tarama tamamlandı. {lost_recorded} kişi takibi bıraktı, "

@@ -329,3 +329,65 @@ def test_snapshots_are_pruned_and_windows_kept(big_account, monkeypatch):
 
     assert db.get_snapshot_count() == 3
     assert _events()[0]["window_start"] == window
+
+
+# ── A scan's result is stored all at once ────────────────────────────────────
+
+def _crash_while_saving_events(monkeypatch, exc):
+    def crash(*a, **k):
+        raise exc
+    monkeypatch.setattr(db, "save_event", crash)
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("disk dolu"), KeyboardInterrupt()])
+def test_scan_interrupted_while_saving_stores_nothing(big_account, monkeypatch, exc):
+    """Regression: the snapshot was committed before the events. A crash or
+    Ctrl+C in between kept the new snapshot (without the people who left), so
+    the next scan saw no change and those departures were lost for good."""
+    snapshots_before = db.get_snapshot_count()
+    big_account["followers"] = [str(i) for i in range(195)]   # five leave
+    real_save_event = db.save_event
+    _crash_while_saving_events(monkeypatch, exc)
+
+    with pytest.raises(type(exc)):
+        tracker.run_scan()
+
+    assert db.get_snapshot_count() == snapshots_before   # the snapshot rolled back too
+    assert len(db.get_latest_follower_snapshot_users()) == 200
+    assert db.get_scan_history(1)[0]["status"] == "failed"
+
+    # The next scan meets the same five departures and records them.
+    monkeypatch.setattr(db, "save_event", real_save_event)
+    result = tracker.run_scan()
+    assert result["lost_followers"] == 5
+    assert len(_events()) == 5
+
+
+def test_first_scan_interrupted_leaves_no_half_baseline(data_dir, monkeypatch):
+    monkeypatch.setattr(ig, "open_app", lambda: None)
+    monkeypatch.setattr(ig, "get_followers", lambda: [_user("1")])
+    monkeypatch.setattr(ig, "get_following", lambda: [_user("2")])
+    monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
+    monkeypatch.setattr(tracker, "INTER_FETCH_MIN_DELAY", 0.0)
+    monkeypatch.setattr(tracker, "INTER_FETCH_MAX_DELAY", 0.0)
+
+    def crash(*a, **k):
+        raise RuntimeError("kesildi")
+
+    monkeypatch.setattr(db, "save_following_snapshot", crash)
+
+    with pytest.raises(RuntimeError):
+        tracker.run_scan()
+    assert db.get_snapshot_count() == 0           # no follower list without its following list
+
+
+def test_readers_see_the_previous_state_until_commit(data_dir):
+    """The web page reads from other threads while a scan writes."""
+    seen = {}
+    with db.transaction():
+        db.complete_scan(db.create_scan(), 0, 0)
+        reader = threading.Thread(target=lambda: seen.update(n=len(db.get_scan_history(10))))
+        reader.start()
+        reader.join(5)
+    assert seen["n"] == 0
+    assert len(db.get_scan_history(10)) == 1

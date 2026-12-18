@@ -1,4 +1,5 @@
 import os
+import threading
 import sqlite3
 import json
 import logging
@@ -102,9 +103,21 @@ def get_connection():
     return conn
 
 
+# The connection of the transaction open in this thread, if any (transaction()).
+_tx = threading.local()
+
+
 @contextmanager
 def db():
-    """Context manager for database connections."""
+    """Context manager for database connections.
+
+    Inside transaction() it hands out that transaction's connection and leaves
+    committing to it; otherwise each block is its own connection and commit.
+    """
+    shared = getattr(_tx, "conn", None)
+    if shared is not None:
+        yield shared
+        return
     conn = get_connection()
     try:
         yield conn
@@ -113,6 +126,36 @@ def db():
         conn.rollback()
         raise
     finally:
+        conn.close()
+
+
+@contextmanager
+def transaction():
+    """Make every write in the block land together, or none of them.
+
+    A scan stores its result in several steps (snapshots, flags, events, the
+    scan row). Committed one by one, a crash or Ctrl+C between them left a new
+    snapshot without the events it implied: the next scan compared against
+    that snapshot, and those departures were never recorded. One transaction
+    per scan makes it all or nothing. Reads from other threads (the web page)
+    keep seeing the previous state until it commits.
+    """
+    if getattr(_tx, "conn", None) is not None:
+        yield  # already inside one: it is the outer block that commits
+        return
+    conn = get_connection()
+    # Take the write lock up front, so the block cannot fail halfway for lack
+    # of it.
+    conn.execute("BEGIN IMMEDIATE")
+    _tx.conn = conn
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        _tx.conn = None
         conn.close()
 
 

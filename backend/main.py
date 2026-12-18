@@ -8,11 +8,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 
 import database as db
-from config import FRONTEND_DIR, APP_NAME, APP_VERSION
+from config import FRONTEND_DIR, APP_NAME, APP_VERSION, PORT
 
 from routes.auth import router as auth_router
 from routes.tracker import router as scan_router
@@ -49,6 +50,52 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# ── Request origin ────────────────────────────────────────────────────────────
+# The only page allowed to drive this API is the one it serves itself.
+ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+ALLOWED_ORIGINS = [f"http://{host}:{PORT}" for host in ALLOWED_HOSTS]
+
+# Methods that change something. A browser sends a body-less cross-site POST
+# without any CORS preflight (CORS only hides the response, it does not stop
+# the request), so without this check any web page could log the account out
+# or start a scan just by being open.
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+# Content Security Policy: everything comes from this server except avatars,
+# which Instagram serves from its own (rotating) CDN hosts. The page has no
+# inline script or style, so none is allowed: if a render ever let markup
+# through, the browser would still refuse to run it.
+_CSP = "; ".join([
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' https: data:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+
+
+@app.middleware("http")
+async def reject_cross_site_writes(request: Request, call_next):
+    """Refuse state-changing requests sent from another site's page.
+
+    Browsers attach Origin to every cross-origin POST, so a foreign Origin is a
+    reliable signal. A request with no Origin at all is not from a web page
+    (curl, the CLI) and is let through: it cannot be forged by a site the user
+    merely visits.
+    """
+    if request.method in _UNSAFE_METHODS:
+        origin = request.headers.get("origin")
+        if origin is not None and origin not in ALLOWED_ORIGINS:
+            logger.warning("Rejected %s %s from origin %r", request.method, request.url.path, origin)
+            return JSONResponse(status_code=403, content={"detail": "Bu istek başka bir siteden geldi; reddedildi."})
+    return await call_next(request)
+
+
 # ── Security Headers Middleware ───────────────────────────────────────────────
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
@@ -57,21 +104,26 @@ async def add_security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     # Block the page from being loaded in an iframe (clickjacking)
     response.headers["X-Frame-Options"] = "DENY"
-    # Basic XSS protection for older browsers
-    response.headers["X-XSS-Protection"] = "1; mode=block"
+    # The legacy XSS auditor this header switched on was removed from browsers
+    # and could itself be abused; "0" is the current recommendation. The CSP
+    # below is what actually guards against injected script.
+    response.headers["X-XSS-Protection"] = "0"
+    response.headers["Content-Security-Policy"] = _CSP
     # Only send referrer for same-origin requests
     response.headers["Referrer-Policy"] = "same-origin"
     return response
 
-# ── CORS ─────────────────────────────────────────────────────────────────────
+# ── Host and CORS ────────────────────────────────────────────────────────────
+# Host check: refuses any Host header but these. Without it a DNS-rebinding
+# page (a hostile domain re-pointed at 127.0.0.1) counts as same-origin to the
+# browser, and could read the follower lists and post unfollows.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+
 # Restricted to localhost only — this app is never meant to be
 # accessed from a remote origin.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],

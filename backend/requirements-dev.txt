@@ -15,6 +15,11 @@
 # Stop hook can only pass when the suite does.
 pytest==9.1.1
 
+# HTTP client behind FastAPI's TestClient, used by tests/test_security.py.
+# Starlette now looks for httpx2 (pydantic's successor to httpx) and warns when
+# it finds plain httpx instead.
+httpx2==2.18.1
+
 # Type checker, run by .claude/verify.sh after the tests (config:
 # backend/pyrightconfig.json). The wheel bundles pyright itself, and the
 # [nodejs] extra installs Node as a wheel too, so nothing is downloaded from npm

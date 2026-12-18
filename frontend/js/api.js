@@ -26,10 +26,24 @@ const api = {
     // caller shows a sentence rather than "[object Object]".
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(messageFrom(data) || `Sunucu ${res.status} döndü.`);
+      const err = new Error(messageFrom(data) || `Sunucu ${res.status} döndü.`);
+      // Callers decide by status, not by message text: 401 means the session
+      // is gone, 409 that a scan is already running.
+      err.status = res.status;
+      if (res.status === 401 && typeof api.onUnauthorized === 'function') {
+        api.onUnauthorized();
+      }
+      throw err;
     }
     return data;
   },
+
+  /**
+   * Set by app.js. Called on any 401 before the error reaches the caller, so a
+   * session that ended (server restarted, signed out elsewhere) sends the
+   * reader back to sign-in instead of leaving them on a page that cannot load.
+   */
+  onUnauthorized: null,
 
   // ── Auth ──────────────────────────────────────────────────
   authStatus()           { return this._fetch('/api/auth/status'); },

@@ -24,7 +24,7 @@
 | 🆕 **Yeni Takipçiler** | Son taramada gelen yeni takipçiler |
 | 🕐 **Tarama Geçmişi** | Tüm geçmiş taramaların detaylı özeti |
 | 🔄 **Karşılaştırmalı Analiz** | Her taramada önceki snapshot ile karşılaştırma |
-| 🔒 **Tam Yerel** | Hiçbir veri dış sunucuya gönderilmez |
+| 🔒 **Yerel Kayıt** | Kayıtlar ve oturum yalnızca bu bilgisayarda tutulur; uygulama yalnızca Instagram'ın kendisiyle konuşur (profil fotoğrafları da Instagram'dan yüklenir) |
 
 ---
 

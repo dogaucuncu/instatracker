@@ -15,6 +15,9 @@ const state = {
   account: null,
   activeTab: 'unfollowers',
   scanPoll: null,
+  // Bumped whenever polling starts or stops, so a status request that was
+  // already in flight cannot act on a loop that has since been retired.
+  pollRun: 0,
   pendingUnfollow: null,
   lastFocused: null,
   scannedAtLeastOnce: false,
@@ -192,13 +195,36 @@ function adoptAccount(account) {
   }
 }
 
-function enterApp(account) {
+async function enterApp(account) {
   adoptAccount(account);
   showApp();
   selectTab(tabFromUrl());
-  loadStats();
+  // The stats come first: they say whether any scan has run, and an empty list
+  // reads "no scan yet" or "nobody left" depending on it. Loading both at once
+  // let an empty list win the race and claim no scan had ever been made.
+  await loadStats();
+  if (!state.account) return; // the stats found the session gone
   loadTab(state.activeTab);
+  resumeScanIfRunning();
 }
+
+/**
+ * The session ended while the app was open: the server was restarted, or it
+ * was signed out from somewhere else. Only acts from the app screen; on the
+ * sign-in screen a 401 is simply a wrong password, shown where it happened.
+ */
+function sessionExpired() {
+  if (!state.account) return;
+  state.account = null;
+  stopPolling();
+  if (!$('scrim').classList.contains('hidden')) closeDialog();
+  showGate();
+  showStep('step-password');
+  showLoginError('Oturum sona erdi. Devam etmek için yeniden giriş yap.');
+  $('inp-username').focus();
+}
+
+api.onUnauthorized = sessionExpired;
 
 $('form-login').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -279,8 +305,11 @@ for (const id of ['btn-back-code', 'btn-back-device']) {
 }
 
 $('btn-logout').addEventListener('click', async () => {
-  await api.logout().catch(() => {});
+  // Cleared first, so the 401s of requests still in flight are not read as
+  // the session expiring on its own.
   state.account = null;
+  stopPolling();
+  await api.logout().catch(() => {});
   showGate();
   showStep('step-password');
   $('inp-username').focus();
@@ -301,7 +330,8 @@ function renderVerdict(stats) {
   } else if (left === 0) {
     text = 'kişi takibini bıraktı. Kayıtta ayrılan yok.';
   } else {
-    text = left === 1 ? 'kişi takibini bıraktı.' : 'kişi takibini bıraktı.';
+    // Turkish keeps the noun singular after a number: one form for any count.
+    text = 'kişi takibini bıraktı.';
   }
   $('hero-count').textContent = count;
   $('hero-text').textContent = text;
@@ -322,6 +352,7 @@ async function loadStats() {
     $('count-deactivated').textContent = num(s.deactivated);
     $('count-new-followers').textContent = num(s.new_followers);
   } catch (err) {
+    if (err.status === 401) return; // sessionExpired() has already said so
     toast('Özet yüklenemedi: ' + (err.message || 'bilinmeyen hata'), 'problem');
   }
 }
@@ -612,24 +643,70 @@ $('btn-scan').addEventListener('click', async () => {
     await api.startScan();
     pollScan();
   } catch (err) {
+    if (err.status === 409) {
+      // Already running (started before a reload, or in another tab): follow
+      // that scan rather than report an error about it.
+      toast('Bir tarama zaten sürüyor; ilerlemesi burada gösteriliyor.', 'info');
+      $('scan-msg').textContent = 'Takipçi ve takip listeleri çekiliyor…';
+      pollScan();
+      return;
+    }
     toast(err.message || 'Tarama başlatılamadı.', 'problem');
     scanUI(false);
   }
 });
 
+/**
+ * A scan takes minutes and runs on the server, so the page can be reloaded or
+ * reopened in the middle of one. Pick it up again instead of offering a
+ * "Scan now" button the server would refuse with 409.
+ */
+async function resumeScanIfRunning() {
+  let res;
+  try {
+    res = await api.scanStatus();
+  } catch (err) {
+    return; // Not knowing is no reason to show a scan as running.
+  }
+  if (res.status !== 'running' || !state.account) return;
+  scanUI(true);
+  $('scan-msg').textContent = 'Takipçi ve takip listeleri çekiliyor…';
+  pollScan();
+}
+
+const POLL_MS = 3000;
+// One failed status request (a hiccup, a slow response) is not the end of the
+// scan, which carries on on the server either way. Give up only after this
+// many in a row, about 15 seconds of silence.
+const POLL_MAX_FAILURES = 5;
+
 function pollScan() {
-  if (state.scanPoll) window.clearInterval(state.scanPoll);
-  state.scanPoll = window.setInterval(async () => {
+  window.clearTimeout(state.scanPoll);
+  const run = ++state.pollRun;
+  let failures = 0;
+
+  // Each request is scheduled after the previous one has answered, so a slow
+  // answer can never stack requests on top of each other.
+  const next = () => { state.scanPoll = window.setTimeout(tick, POLL_MS); };
+
+  async function tick() {
     let res;
     try {
       res = await api.scanStatus();
     } catch (err) {
+      if (run !== state.pollRun) return;
+      failures += 1;
+      if (failures < POLL_MAX_FAILURES) { next(); return; }
       stopPolling();
-      toast('Tarama durumu alınamadı.', 'problem');
+      toast('Tarama durumu alınamıyor. Sunucu çalışıyor mu? Sayfayı yenilediğinde tarama sürüyorsa yeniden izlenir.', 'problem', 8000);
       return;
     }
+    if (run !== state.pollRun) return;
+    failures = 0;
+
     if (res.status === 'running') {
       $('scan-msg').textContent = 'Takipçi ve takip listeleri çekiliyor…';
+      next();
       return;
     }
     stopPolling();
@@ -645,12 +722,15 @@ function pollScan() {
     } else if (res.status === 'error') {
       toast('Tarama hatası: ' + (res.message || 'bilinmeyen'), 'problem', 8000);
     }
-  }, 3000);
+  }
+
+  next();
 }
 
 function stopPolling() {
-  if (state.scanPoll) window.clearInterval(state.scanPoll);
+  window.clearTimeout(state.scanPoll);
   state.scanPoll = null;
+  state.pollRun += 1;
   scanUI(false);
 }
 
@@ -717,6 +797,7 @@ $('btn-dialog-confirm').addEventListener('click', async () => {
     await loadStats();
     await loadTab(state.activeTab);
   } catch (err) {
+    if (err.status === 401) return; // sessionExpired() has already said so
     toast(err.message || 'Takip bırakılamadı.', 'problem');
   } finally {
     setBusy(button, false, 'Takibi bırak');

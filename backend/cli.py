@@ -3,129 +3,283 @@
 InstaTracker CLI — Terminal arayüzü
 Kullanım: python cli.py <komut>
 """
+import logging
+import logging.handlers
 import sys
-import json
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
+from typing import NoReturn, Optional
 
 # Add backend dir to path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 from rich import box
-from rich.text import Text
 from rich.prompt import Prompt, Confirm
 
+import config
 import database as db
 from services import instagram_service as ig
 from services import tracker_service
 
 console = Console()
 
+# Times are stored in UTC and shown in this zone; None is the computer's own.
+_DISPLAY_TZ: Optional[tzinfo] = None
 
-def _check_login():
-    """Ensure user is logged in, prompt if not."""
-    if ig.is_logged_in():
-        return True
-    # Try loading session
-    if ig.load_session():
-        return True
-    console.print("[yellow]⚠ Giriş yapılmamış. Lütfen önce 'python cli.py login' komutunu çalıştırın.[/]")
-    return False
+# Exit status of a command interrupted with Ctrl+C, as shells report it.
+_INTERRUPTED = 130
+
+
+def _fail(message: str) -> NoReturn:
+    """Print an error and end the command with a non-zero exit status.
+
+    Scripts and scheduled tasks read the exit status, so a failed scan must not
+    end with the 0 of a successful one.
+    """
+    console.print(f"[red]✗ {escape(message)}[/]")
+    raise SystemExit(1)
+
+
+def _local(iso: Optional[str], with_time: bool = True) -> str:
+    """A stored UTC timestamp in local time, e.g. 18.12.2026 14:05."""
+    if not iso:
+        return "—"
+    try:
+        moment = datetime.fromisoformat(iso)
+    except ValueError:
+        return iso
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    moment = moment.astimezone(_DISPLAY_TZ)
+    return moment.strftime("%d.%m.%Y %H:%M" if with_time else "%d.%m.%Y")
+
+
+def _window(start_iso: Optional[str], end_iso: Optional[str]) -> str:
+    """When an event happened, as the span between two scans.
+
+    Instagram records no moment for an unfollow, only who follows an account
+    now: the honest answer is "after the scan that last saw them, by the one
+    that noticed". Same as the web interface's date column.
+    """
+    if not end_iso:
+        return "—"
+    if not start_iso or start_iso >= end_iso:
+        return f"en geç {_local(end_iso, with_time=False)}"
+    start_day, end_day = _local(start_iso, False), _local(end_iso, False)
+    if start_day == end_day:
+        return f"{start_day} {_local(start_iso)[-5:]}–{_local(end_iso)[-5:]}"
+    return f"{start_day} – {end_day}"
+
+
+def _setup_logging() -> None:
+    """Send the services' log records to data/cli.log, not the terminal.
+
+    Without a handler Python prints warnings and errors on the terminal, a scan
+    error as an English log line with a full traceback over the message meant
+    for the user. The file keeps them for when something needs looking into.
+    """
+    root = logging.getLogger()
+    path = config.DATA_DIR / "cli.log"
+    for old in [h for h in root.handlers if getattr(h, "_instatracker_cli", False)]:
+        if Path(getattr(old, "baseFilename", "")) == path:
+            return
+        root.removeHandler(old)  # the data directory moved (tests do this)
+        old.close()
+    handler = logging.handlers.RotatingFileHandler(
+        path, maxBytes=1_000_000, backupCount=1, encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    setattr(handler, "_instatracker_cli", True)
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+
+def _require_saved_login() -> None:
+    """For commands that only read records: is there a signed-in account?
+
+    Decided from session.json alone, without asking Instagram: showing what is
+    already stored needs no network, and every check would be one more request
+    from the account.
+    """
+    if not click.get_current_context().obj.get("signed_in"):
+        _fail("Giriş yapılmamış. Lütfen önce 'python cli.py login' komutunu çalıştırın.")
+
+
+def _require_live_login() -> None:
+    """For commands that talk to Instagram: a session Instagram still accepts."""
+    if ig.is_logged_in() or ig.load_session():
+        return
+    _fail("Giriş yapılmamış ya da oturum sona ermiş. Lütfen 'python cli.py login' komutunu çalıştırın.")
 
 
 @click.group()
-def cli():
+@click.pass_context
+def cli(ctx: click.Context):
     """🔍 InstaTracker — Instagram Takipçi Takip Sistemi"""
+    _setup_logging()
     db.init_db()
     # Each account has its own database: open the signed-in one's, so commands
-    # that only read records (stats) show that account's.
-    ig.use_saved_account()
+    # that only read records show that account's.
+    ctx.ensure_object(dict)["signed_in"] = ig.use_saved_account()
+
+
+# ── Sign-in ──────────────────────────────────────────────────────────────────
+
+def _ask_code(result: dict) -> dict:
+    """Ask for the 2FA code; one retry if it was mistyped."""
+    if result.get("message"):
+        console.print(f"[yellow]{escape(result['message'])}[/]")
+    else:
+        console.print("[yellow]📱 2FA doğrulaması gerekiyor.[/]")
+    outcome: dict = {}
+    for attempt in range(2):
+        code = Prompt.ask("Doğrulama kodunu girin").strip().replace(" ", "")
+        with console.status("[bold green]Kod doğrulanıyor..."):
+            outcome = ig.verify_2fa(code)
+        if outcome["status"] == "ok" or attempt == 1:
+            break
+        console.print(f"[yellow]{escape(outcome.get('message') or 'Kod kabul edilmedi.')}[/]")
+    return outcome
+
+
+def _wait_for_approval() -> dict:
+    """Instagram wants the sign-in approved on the phone: wait for the user."""
+    console.print(
+        "[yellow]📲 Instagram bu girişin telefondan onaylanmasını istiyor. "
+        "Telefonundaki Instagram bildirimini onayla.[/]"
+    )
+    while True:
+        if not Confirm.ask("Onayladın mı? (Hayır dersen giriş iptal edilir)", default=True):
+            return {"status": "cancelled"}
+        with console.status("[bold green]Onay denetleniyor..."):
+            outcome = ig.retry_challenge()
+        if outcome["status"] != "challenge_still_pending":
+            return outcome
+        console.print(f"[yellow]{escape(outcome.get('message') or 'Instagram henüz onaylamadı.')}[/]")
 
 
 @cli.command()
 def login():
     """Instagram hesabınıza giriş yapın."""
+    try:
+        with ig.exclusive("giriş"):
+            _login()
+    except ig.Busy as e:
+        _fail(str(e))
+
+
+def _login() -> None:
+    # A saved session Instagram still accepts is reused: a password login
+    # when none is needed is one of the strongest bot signals there is.
+    with console.status("[bold green]Kayıtlı oturum denetleniyor..."):
+        reused = ig.load_session()
+    if reused:
+        account = db.get_account() or ig.save_signed_in_account()
+        console.print(
+            f"[green]✓ Zaten giriş yapılmış: @{escape(account['username'])}. "
+            f"Başka hesaba geçmek için önce 'python cli.py logout'.[/]"
+        )
+        return
+
     console.print(Panel("[bold magenta]InstaTracker — Giriş[/]", box=box.ROUNDED))
-    username = Prompt.ask("📧 Instagram kullanıcı adı")
+    username = Prompt.ask("📧 Instagram kullanıcı adı").strip().lstrip("@")
     password = Prompt.ask("🔑 Şifre", password=True)
+    if not username or not password:
+        _fail("Kullanıcı adı ve şifre gerekli.")
 
     with console.status("[bold green]Giriş yapılıyor..."):
         result = ig.login(username, password)
 
-    if result["status"] == "ok":
-        info = ig.get_account_info()
-        db.save_account(info["pk"], info["username"], info["full_name"], info["profile_pic_url"])
-        console.print(f"[bold green]✓ Giriş başarılı! Hoş geldiniz, @{info['username']}[/]")
-    elif result["status"] == "2fa_required":
-        console.print("[yellow]📱 2FA doğrulaması gerekiyor.[/]")
-        code = Prompt.ask("Doğrulama kodunu girin")
-        result2 = ig.verify_2fa(code)
-        if result2["status"] == "ok":
-            info = ig.get_account_info()
-            db.save_account(info["pk"], info["username"], info["full_name"], info["profile_pic_url"])
-            console.print(f"[bold green]✓ Giriş başarılı! Hoş geldiniz, @{info['username']}[/]")
+    # Approval and code can follow each other (approval, then an SMS code), so
+    # keep answering until Instagram says yes or no.
+    for _ in range(4):
+        if result["status"] == "challenge_required":
+            result = _wait_for_approval()
+        elif result["status"] == "2fa_required":
+            result = _ask_code(result)
         else:
-            console.print(f"[red]✗ 2FA hatası: {result2.get('message')}[/]")
-    else:
-        console.print(f"[red]✗ Giriş başarısız: {result.get('message')}[/]")
+            break
+
+    if result["status"] == "cancelled":
+        console.print("[dim]Giriş iptal edildi.[/]")
+        return
+    if result["status"] != "ok":
+        _fail(f"Giriş başarısız: {result.get('message') or 'bilinmeyen hata'}")
+
+    try:
+        info = ig.save_signed_in_account()
+    except Exception as e:
+        _fail(f"Giriş yapıldı ama hesap bilgileri alınamadı: {e}")
+    console.print(f"[bold green]✓ Giriş başarılı! Hoş geldiniz, @{escape(info['username'])}[/]")
 
 
 @cli.command()
 def logout():
     """Çıkış yapın."""
-    ig.logout()
+    try:
+        with ig.exclusive("çıkış"):
+            ig.logout()
+    except ig.Busy as e:
+        _fail(str(e))
     console.print("[green]✓ Çıkış yapıldı.[/]")
 
 
 @cli.command()
 def status():
     """Giriş durumunu ve hesap bilgilerini göster."""
+    _require_saved_login()
     account = db.get_account()
-    if account and (ig.is_logged_in() or ig.load_session()):
-        stats = db.get_dashboard_stats()
-        console.print(Panel(
-            f"[bold]👤 @{account['username']}[/]\n"
-            f"[dim]{account.get('full_name', '')}[/]\n\n"
-            f"👥 Takipçi: [cyan]{stats['follower_count']}[/]  |  "
-            f"👣 Takip: [cyan]{stats['following_count']}[/]\n"
-            f"📊 Toplam tarama: [cyan]{stats['total_scans']}[/]\n"
-            f"🕐 Son tarama: [cyan]{stats.get('last_scan', 'Henüz yok')}[/]",
-            title="[magenta]Hesap Durumu[/]",
-            box=box.ROUNDED,
-        ))
-    else:
-        console.print("[yellow]⚠ Giriş yapılmamış.[/]")
+    stats = db.get_dashboard_stats()
+    name = f"@{escape(account['username'])}" if account else "(hesap bilgisi henüz kaydedilmedi)"
+    full_name = escape(account.get("full_name") or "") if account else ""
+    last_scan = _local(stats["last_scan"]) if stats.get("last_scan") else "Henüz yok"
+    console.print(Panel(
+        f"[bold]👤 {name}[/]\n"
+        f"[dim]{full_name}[/]\n\n"
+        f"👥 Takipçi: [cyan]{stats['follower_count']}[/]  |  "
+        f"👣 Takip: [cyan]{stats['following_count']}[/]\n"
+        f"📊 Toplam tarama: [cyan]{stats['total_scans']}[/]\n"
+        f"🕐 Son tarama: [cyan]{last_scan}[/]\n\n"
+        f"[dim]Oturumun Instagram'da hâlâ geçerli olup olmadığı bir sonraki "
+        f"taramada ya da girişte denetlenir.[/]",
+        title="[magenta]Hesap Durumu[/]",
+        box=box.ROUNDED,
+    ))
 
+
+# ── Scan ─────────────────────────────────────────────────────────────────────
 
 @cli.command()
 def scan():
     """Takipçi listesini tara ve değişiklikleri tespit et."""
-    if not _check_login():
-        return
-
     try:
         tracker_service.check_scan_allowed()
     except tracker_service.ScanTooSoon as e:
-        console.print(f"[yellow]⏳ {e}[/]")
-        return
+        console.print(f"[yellow]⏳ {escape(str(e))}[/]")
+        raise SystemExit(1)
+    if ig.busy():
+        _fail(ig.busy_message("tarama"))
+    _require_live_login()
 
     console.print(Panel("[bold cyan]🔍 Tarama Başlatılıyor...[/]", box=box.ROUNDED))
-    console.print("[dim]Bu işlem hesabınızdaki takipçi sayısına bağlı olarak birkaç dakika sürebilir.[/]\n")
+    console.print("[dim]Bu işlem hesabınızdaki takipçi sayısına bağlı olarak birkaç dakika sürebilir. "
+                  "Ctrl+C ile durdurabilirsiniz.[/]\n")
 
-    with console.status("[bold green]Takipçiler ve takip edilenler çekiliyor..."):
-        try:
+    try:
+        with console.status("[bold green]Takipçiler ve takip edilenler çekiliyor..."):
             result = tracker_service.run_scan()
-        except Exception as e:
-            console.print(f"[red]✗ Tarama hatası: {e}[/]")
-            return
+    except KeyboardInterrupt:
+        console.print("[yellow]Tarama durduruldu.[/]")
+        raise SystemExit(_INTERRUPTED)
+    except Exception as e:
+        _fail(f"Tarama hatası: {e}")
 
-    status_icon = "✓" if result["status"] in ("completed", "first_scan") else "✗"
-    color = "green" if result["status"] in ("completed", "first_scan") else "red"
-
-    console.print(f"[bold {color}]{status_icon} {result['message']}[/]\n")
+    console.print(f"[bold green]✓ {escape(result['message'])}[/]\n")
 
     if result["status"] == "completed":
         table = Table(box=box.SIMPLE_HEAVY)
@@ -134,43 +288,44 @@ def scan():
         table.add_row("🆕 Yeni Takipçi", str(result["new_followers"]))
         table.add_row("👋 Takipten Çıkan", str(result["lost_followers"]))
         table.add_row("📝 Yeni Kayıt", str(result["events_created"]))
+        for key, label in (
+            ("missing_but_following", "👀 Listede yok ama takip ediyor"),
+            ("unverified", "❔ Doğrulanamadı (sonra denenecek)"),
+            ("deferred", "⏭  Bu taramada sorgulanmadı"),
+        ):
+            if result.get(key):
+                table.add_row(label, str(result[key]))
         console.print(table)
 
+
+# ── Lists ────────────────────────────────────────────────────────────────────
 
 @cli.command()
 def unfollowers():
     """Sizi takipten çıkan kullanıcıları listele."""
-    if not _check_login():
-        return
-    events = db.get_events(event_type="unfollowed", limit=100)
-    _print_event_table(events, "👋 Takipten Çıkanlar", "unfollowed")
+    _require_saved_login()
+    _print_event_table(db.get_events(event_type="unfollowed", limit=100), "👋 Takipten Çıkanlar", "unfollowed")
 
 
 @cli.command()
 def blockers():
     """Sizi engelleyen kullanıcıları listele."""
-    if not _check_login():
-        return
-    events = db.get_events(event_type="blocked", limit=100)
-    _print_event_table(events, "🚫 Engelleyenler", "blocked")
+    _require_saved_login()
+    _print_event_table(db.get_events(event_type="blocked", limit=100), "🚫 Engelleyenler", "blocked")
 
 
 @cli.command()
 def deactivated():
     """Hesabını kapatan/devre dışı bırakan kullanıcıları listele."""
-    if not _check_login():
-        return
-    events = db.get_events(event_type="deactivated", limit=100)
-    _print_event_table(events, "⛔ Hesap Kapatanlar", "deactivated")
+    _require_saved_login()
+    _print_event_table(db.get_events(event_type="deactivated", limit=100), "⛔ Hesap Kapatanlar", "deactivated")
 
 
 @cli.command()
 def new_followers():
     """Yeni takipçileri listele."""
-    if not _check_login():
-        return
-    events = db.get_events(event_type="new_follower", limit=100)
-    _print_event_table(events, "🆕 Yeni Takipçiler", "new_follower")
+    _require_saved_login()
+    _print_event_table(db.get_events(event_type="new_follower", limit=100), "🆕 Yeni Takipçiler", "new_follower")
 
 
 def _print_event_table(events: list, title: str, event_type: str):
@@ -178,69 +333,80 @@ def _print_event_table(events: list, title: str, event_type: str):
         console.print(f"[yellow]Henüz kayıtlı {title.lower()} yok.[/]")
         return
 
+    departure = event_type in ("unfollowed", "blocked", "deactivated")
     table = Table(title=title, box=box.ROUNDED, show_lines=True)
     table.add_column("#", style="dim", width=4)
     table.add_column("Kullanıcı Adı", style="bold magenta")
     table.add_column("Ad Soyad", style="white")
-    table.add_column("Tarih", style="dim")
-
-    if event_type in ("unfollowed", "blocked", "deactivated"):
+    table.add_column("Ne zaman (iki tarama arası)", style="dim")
+    if departure:
         table.add_column("Hala Takip?", style="bold")
 
     for i, ev in enumerate(events, 1):
+        # Names come from Instagram and may hold anything, brackets included:
+        # escaped, or rich would read "[/]" in a name as markup and fail.
         row = [
             str(i),
-            f"@{ev['username']}",
-            ev.get("full_name") or "",
-            ev["detected_at"][:16].replace("T", " "),
+            f"@{escape(ev['username'])}",
+            escape(ev.get("full_name") or ""),
+            _window(ev.get("window_start"), ev["detected_at"]),
         ]
-        if event_type in ("unfollowed", "blocked", "deactivated"):
-            if ev["still_following"]:
-                row.append("[bold yellow]⚠ Evet[/]")
-            else:
-                row.append("[green]Hayır[/]")
+        if departure:
+            row.append("[bold yellow]⚠ Evet[/]" if ev["still_following"] else "[green]Hayır[/]")
         table.add_row(*row)
 
     console.print(table)
     console.print(f"[dim]Toplam: {len(events)} kayıt[/]")
 
 
+# ── Actions ──────────────────────────────────────────────────────────────────
+
 @cli.command()
 @click.argument("username")
 def unfollow(username: str):
     """Belirli bir kullanıcıyı takipten çık.\n\nÖrnek: python cli.py unfollow kullanici_adi"""
-    if not _check_login():
-        return
+    _require_saved_login()
+    username = username.strip().lstrip("@")
 
-    if not Confirm.ask(f"[yellow]@{username}[/] kullanıcısını takipten çıkmak istediğinizden emin misiniz?"):
+    people = db.find_people_by_username(username)
+    if not people:
+        _fail(f"@{username} kayıtlarda bulunamadı (son taramadaki takip ettiklerin ve olaylar arandı). "
+              f"Kullanıcı adını yakın zamanda değiştirdiyse, bir sonraki taramadan sonra yeni adıyla bulunur.")
+    if len(people) > 1:
+        console.print(f"[yellow]@{escape(username)} adıyla kayıtlı birden çok kişi var "
+                      f"(kullanıcı adları el değiştirebilir):[/]")
+        for p in people:
+            console.print(f"  • {escape(p.get('full_name') or '—')} (id {p['user_pk']})")
+        _fail("Hangisi olduğu belirsiz; takipten çıkmayı web arayüzünde, listedeki kişinin satırından yapın.")
+
+    person = people[0]
+    who = f"@{escape(person['username'])}"
+    if person.get("full_name"):
+        who += f" ({escape(person['full_name'])})"
+    if not person["followed"]:
+        console.print("[dim]Not: son taramada takip ettiklerin arasında değildi.[/]")
+    if not Confirm.ask(f"[yellow]{who}[/] kullanıcısını takipten çıkmak istediğinizden emin misiniz?"):
         console.print("[dim]İptal edildi.[/]")
         return
 
-    # Find user_pk from events
-    events = db.get_events(limit=500)
-    user_pk = None
-    for ev in events:
-        if ev["username"].lower() == username.lower():
-            user_pk = ev["user_pk"]
-            break
+    try:
+        with ig.exclusive("takipten çıkma"):
+            _require_live_login()
+            with console.status(f"[yellow]{who} takipten çıkılıyor..."):
+                success = ig.unfollow_user(person["user_pk"])
+    except ig.Busy as e:
+        _fail(str(e))
 
-    if not user_pk:
-        console.print(f"[red]@{username} kullanıcısı kayıtlarda bulunamadı.[/]")
-        return
-
-    with console.status(f"[yellow]@{username} takipten çıkılıyor..."):
-        success = ig.unfollow_user(user_pk)
-
-    if success:
-        db.update_event_still_following(user_pk, False)
-        console.print(f"[bold green]✓ @{username} takipten çıkarıldı.[/]")
-    else:
-        console.print(f"[red]✗ @{username} takipten çıkarılırken hata oluştu.[/]")
+    if not success:
+        _fail(f"@{person['username']} takipten çıkarılırken hata oluştu.")
+    db.update_event_still_following(person["user_pk"], False)
+    console.print(f"[bold green]✓ {who} takipten çıkarıldı.[/]")
 
 
 @cli.command()
 def stats():
     """Genel istatistikleri göster."""
+    _require_saved_login()
     data = db.get_dashboard_stats()
 
     table = Table(title="📊 InstaTracker İstatistikleri", box=box.ROUNDED)
@@ -258,7 +424,7 @@ def stats():
     table.add_row("⚠  Hala Takip Ettiklerim", str(data["still_following_count"]))
     table.add_row("─" * 20, "─" * 10)
     table.add_row("🔍 Toplam Tarama", str(data["total_scans"]))
-    table.add_row("🕐 Son Tarama", data.get("last_scan", "Henüz yok") or "Henüz yok")
+    table.add_row("🕐 Son Tarama", _local(data["last_scan"]) if data.get("last_scan") else "Henüz yok")
 
     console.print(table)
 

@@ -150,6 +150,12 @@ python cli.py unfollow <kullanici_adi>
 python cli.py logout
 ```
 
+- Listeleme komutları (`unfollowers`, `stats`, `status` …) yalnızca kayıtlı verileri gösterir; Instagram'a istek atmaz, internet olmadan da çalışır.
+- Tarihler bilgisayarın saat diliminde, "iki tarama arası" aralık olarak gösterilir (Instagram takipten çıkma anını kaydetmez).
+- Girişte Instagram telefondan onay isterse CLI bekler; onayladıktan sonra "evet" demen yeterli. Geçerli bir oturum varsa yeniden şifre sorulmaz.
+- Web arayüzünde tarama sürerken CLI'den tarama, takipten çıkma, giriş ve çıkış yapılamaz (ve tersi).
+- Hata ayrıntıları terminale değil `data/cli.log` dosyasına yazılır. Bir komut başarısız olursa çıkış kodu 1, Ctrl+C ile durdurulursa 130 olur.
+
 ---
 
 ## 🏗️ Proje Yapısı
@@ -183,7 +189,8 @@ instatracker/
 │       └── api.js               # Backend API istemcisi
 ├── data/                        # Çalışma zamanı verisi (git'e eklenmez)
 │   ├── instatracker-<id>.db     # Her Instagram hesabının kendi SQLite veritabanı
-│   └── session.json             # Instagram oturum dosyası
+│   ├── session.json             # Instagram oturum dosyası
+│   └── cli.log                  # CLI hata günlüğü
 ├── .claude/verify.sh            # Testler + tip denetimi (tek komut)
 ├── start.bat                    # Windows tek tıkla başlatıcı (uv)
 └── README.md

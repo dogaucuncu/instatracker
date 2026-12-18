@@ -417,3 +417,9 @@ def _run_scan() -> dict:
             user_msg = err_str
         db.fail_scan(scan_id, user_msg)
         raise
+
+    except BaseException:
+        # Ctrl+C in the CLI (KeyboardInterrupt) or the process being told to
+        # exit: not an error, but the scan is over and must not stay "running".
+        db.fail_scan(scan_id, "Tarama yarıda kesildi.")
+        raise

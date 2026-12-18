@@ -23,34 +23,6 @@ def _holding(what: str):
         raise HTTPException(409, str(e))
 
 
-def _get_and_save_account_info():
-    """Try to fetch account info from Instagram. If it fails (e.g. Checkpoint),
-    return basic info from the client object."""
-    try:
-        info = ig.get_account_info()
-        db.save_account(
-            pk=info["pk"],
-            username=info["username"],
-            full_name=info["full_name"],
-            profile_pic_url=info["profile_pic_url"],
-        )
-        return info
-    except Exception as e:
-        logger.warning("get_account_info() failed (likely Checkpoint): %s", e)
-        # Fall back to basic info from the client
-        cl = ig.get_client()
-        if cl and cl.user_id:
-            basic = {
-                "pk": str(cl.user_id),
-                "username": cl.username or "unknown",
-                "full_name": "",
-                "profile_pic_url": None,
-            }
-            db.save_account(**basic)
-            return basic
-        raise
-
-
 @router.get("/status")
 def auth_status():
     """Check if user is currently logged in."""
@@ -63,17 +35,7 @@ def auth_status():
     # Try loading session from disk
     if ig.load_session():
         try:
-            info = ig.get_account_info()
-            db.save_account(
-                pk=info["pk"],
-                username=info["username"],
-                full_name=info["full_name"],
-                profile_pic_url=info["profile_pic_url"],
-            )
-            return {
-                "logged_in": True,
-                "account": info,
-            }
+            return {"logged_in": True, "account": ig.save_signed_in_account()}
         except Exception:
             pass
     return {"logged_in": False, "account": None}
@@ -89,7 +51,7 @@ def login(req: LoginRequest):
         result = ig.login(req.username.strip(), req.password)
         if result["status"] == "ok":
             try:
-                info = _get_and_save_account_info()
+                info = ig.save_signed_in_account()
                 return {"status": "ok", "account": info}
             except Exception as e:
                 raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
@@ -120,7 +82,7 @@ def challenge_retry():
         result = ig.retry_challenge()
         if result["status"] == "ok":
             try:
-                info = _get_and_save_account_info()
+                info = ig.save_signed_in_account()
                 return {"status": "ok", "account": info}
             except Exception as e:
                 raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
@@ -145,7 +107,7 @@ def verify_2fa(req: TwoFARequest):
         result = ig.verify_2fa(req.code.strip())
         if result["status"] == "ok":
             try:
-                info = _get_and_save_account_info()
+                info = ig.save_signed_in_account()
                 return {"status": "ok", "account": info}
             except Exception as e:
                 raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")

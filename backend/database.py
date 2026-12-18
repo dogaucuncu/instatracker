@@ -232,7 +232,7 @@ def init_db():
 
 # ── Account ──────────────────────────────────────────────────────────────────
 
-def save_account(pk: str, username: str, full_name: str, profile_pic_url: str):
+def save_account(pk: str, username: str, full_name: str, profile_pic_url: str | None):
     with db() as conn:
         conn.execute("""
             INSERT INTO account (id, pk, username, full_name, profile_pic_url, updated_at)
@@ -352,6 +352,35 @@ def get_latest_following_snapshot_users() -> list[dict]:
             (snap["id"],)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def find_people_by_username(username: str) -> list[dict]:
+    """Everyone recorded under this username, most likely match first.
+
+    The latest following list comes first: it holds the people this account
+    follows, and so the ones it can unfollow. Then events, newest first. One
+    row per person (user_pk); case is ignored, as Instagram ignores it. A
+    username can pass to another account after a rename, so more than one
+    person can come back.
+    """
+    name = username.strip().lstrip("@").lower()
+    found: dict[str, dict] = {}
+    with db() as conn:
+        snap = conn.execute("SELECT id FROM following_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+        if snap:
+            for r in conn.execute(
+                "SELECT user_pk, username, full_name FROM following "
+                "WHERE snapshot_id=? AND lower(username)=?",
+                (snap["id"], name),
+            ):
+                found.setdefault(r["user_pk"], {**dict(r), "followed": True, "detected_at": None})
+        for r in conn.execute(
+            "SELECT user_pk, username, full_name, detected_at FROM events "
+            "WHERE lower(username)=? ORDER BY detected_at DESC",
+            (name,),
+        ):
+            found.setdefault(r["user_pk"], {**dict(r), "followed": False})
+    return list(found.values())
 
 
 def get_snapshot_count() -> int:

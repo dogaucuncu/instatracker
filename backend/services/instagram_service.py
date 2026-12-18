@@ -1,3 +1,4 @@
+import sys
 import time
 import random
 import logging
@@ -23,6 +24,7 @@ from instagrapi.exceptions import (
     RateLimitError,
 )
 
+import config
 import database as db
 from services.ig_client import HardenedClient
 from config import (
@@ -67,11 +69,51 @@ _client: Optional[HardenedClient] = None
 # run in parallel threads: an unfollow sent while a scan was paging through the
 # follower list put two requests on the wire at once — not something one phone
 # does — and the two operations overwrote each other's request pacing.
+#
+# The thread lock covers this process. The CLI is another process on the same
+# account, device and session file, so the lock is also taken on a file in
+# data/, which the operating system releases even if the holder is killed.
 _operation_lock = threading.Lock()
 
 
 class Busy(Exception):
     """Another Instagram operation (usually a scan) is in progress."""
+
+
+def _lock_file_path() -> Path:
+    return config.DATA_DIR / "instagram.lock"
+
+
+def _try_lock_file(handle) -> bool:
+    """Take the OS lock on handle without waiting; False if another process has it."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_file(handle) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def busy_message(what: str) -> str:
+    return (
+        f"Şu an başka bir Instagram işlemi (büyük ihtimalle tarama; web arayüzünde "
+        f"ya da CLI'de) sürüyor; {what} için o bitince tekrar deneyin."
+    )
 
 
 @contextmanager
@@ -82,16 +124,29 @@ def exclusive(what: str):
     would surprise the user long after they gave up on it.
     """
     if not _operation_lock.acquire(blocking=False):
-        raise Busy(f"Şu an başka bir Instagram işlemi (büyük ihtimalle tarama) sürüyor; {what} için o bitince tekrar deneyin.")
+        raise Busy(busy_message(what))
+    handle = None
     try:
-        yield
+        handle = open(_lock_file_path(), "a+")
+        if not _try_lock_file(handle):
+            raise Busy(busy_message(what))
+        try:
+            yield
+        finally:
+            _unlock_file(handle)
     finally:
+        if handle is not None:
+            handle.close()
         _operation_lock.release()
 
 
 def busy() -> bool:
-    """True while an Instagram operation holds the client."""
-    return _operation_lock.locked()
+    """True while an Instagram operation holds the client, here or in another process."""
+    try:
+        with exclusive("kontrol"):
+            return False
+    except Busy:
+        return True
 # Store pending 2FA state
 _pending_2fa: dict = {}
 # Store pending challenge (device approval) state
@@ -279,6 +334,30 @@ def is_logged_in() -> bool:
         return False
 
 
+def _saved_client() -> Optional[HardenedClient]:
+    """A client carrying the saved login, not yet checked with Instagram.
+
+    None when there is no saved login to use: no file, only a device
+    fingerprint, or a session tied to instagrapi's flagged default device.
+    """
+    if not SESSION_FILE.exists():
+        return None
+    cl = HardenedClient(settings={})
+    cl.delay_range = [LOGIN_MIN_DELAY, LOGIN_MAX_DELAY]
+    cl.load_settings(str(SESSION_FILE))
+    _sync_app_version(cl)  # a saved session may predate the current build
+    if (cl.device_settings or {}).get("device") in _LEGACY_DEFAULT_DEVICES:
+        # Old session tied to instagrapi's flagged default device — force a
+        # fresh login so it is reseeded on the realistic Turkish fingerprint.
+        logger.info("Saved session uses legacy default device; forcing re-login to upgrade fingerprint.")
+        return None
+    if not cl.user_id:
+        # Only a device fingerprint was saved, no auth token yet.
+        logger.info("Saved session has no auth token; password login required.")
+        return None
+    return cl
+
+
 def load_session() -> bool:
     """Reuse a saved session WITHOUT re-entering the password.
 
@@ -289,22 +368,9 @@ def load_session() -> bool:
     the persisted device fingerprint must survive so the next password login
     comes from the same, already-known device.
     """
-    global _client
-    if not SESSION_FILE.exists():
-        return False
     try:
-        cl = HardenedClient(settings={})
-        cl.delay_range = [LOGIN_MIN_DELAY, LOGIN_MAX_DELAY]
-        cl.load_settings(str(SESSION_FILE))
-        _sync_app_version(cl)  # a saved session may predate the current build
-        if (cl.device_settings or {}).get("device") in _LEGACY_DEFAULT_DEVICES:
-            # Old session tied to instagrapi's flagged default device — force a
-            # fresh login so it is reseeded on the realistic Turkish fingerprint.
-            logger.info("Saved session uses legacy default device; forcing re-login to upgrade fingerprint.")
-            return False
-        if not cl.user_id:
-            # Only a device fingerprint was saved, no auth token yet.
-            logger.info("Saved session has no auth token; password login required.")
+        cl = _saved_client()
+        if cl is None:
             return False
         # Validate the token without touching username/password. This is a warm
         # start of the app, not a cold one — the feed is the first screen.
@@ -694,12 +760,20 @@ def logout():
     the whole file, as this used to, made the next login come from a phone
     Instagram had never seen.
     """
-    global _client
-    if _client:
+    cl = _client
+    if cl is None:
+        # A process that never used the session (the CLI starts fresh each
+        # time) still ends it at Instagram, rather than leaving a valid token
+        # behind that this app no longer knows about. One request, no check.
         try:
-            _client.logout()
-        except Exception:
-            pass
+            cl = _saved_client()
+        except Exception as e:
+            logger.warning("Saved session unreadable at sign-out: %s", e)
+    if cl is not None:
+        try:
+            cl.logout()
+        except Exception as e:
+            logger.warning("Instagram logout request failed (signed out locally): %s", e)
     _forget_login()
 
 
@@ -738,6 +812,34 @@ def _save_session():
     if _client:
         _client.dump_settings(str(SESSION_FILE))
         logger.info("Session saved to %s", SESSION_FILE)
+
+
+def save_signed_in_account() -> dict:
+    """Record the signed-in account in its database and return it.
+
+    Asks Instagram for the profile; if that fails (a Checkpoint right after a
+    login is common), falls back to what the client itself knows.
+    """
+    try:
+        info = get_account_info()
+    except Exception as e:
+        logger.warning("get_account_info() failed (likely Checkpoint): %s", e)
+        cl = _client
+        if not (cl and cl.user_id):
+            raise
+        info = {
+            "pk": str(cl.user_id),
+            "username": cl.username or "unknown",
+            "full_name": "",
+            "profile_pic_url": None,
+        }
+    db.save_account(
+        pk=info["pk"],
+        username=info["username"],
+        full_name=info["full_name"],
+        profile_pic_url=info["profile_pic_url"],
+    )
+    return info
 
 
 def get_account_info() -> dict:

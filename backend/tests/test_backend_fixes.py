@@ -260,8 +260,19 @@ def test_logout_keeps_the_device_and_drops_the_login(data_dir, monkeypatch):
     }))
     monkeypatch.setattr(ig, "SESSION_FILE", session)
     monkeypatch.setattr(ig, "_client", None)
+    ended = []
+
+    class SavedSession:
+        def logout(self):
+            ended.append(True)
+
+    monkeypatch.setattr(ig, "_saved_client", lambda: SavedSession())
 
     ig.logout()
+
+    # A fresh process (the CLI) has no client in memory: the saved session is
+    # still ended at Instagram, with one request.
+    assert ended == [True]
 
     kept = json.loads(session.read_text())
     assert set(kept) == {"uuids", "device_settings", "user_agent", "mid"}

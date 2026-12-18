@@ -16,7 +16,7 @@ uvicorn[standard]==0.48.0
 # logs in through Instagram's current Bloks/CAA flow instead. Every release also
 # carries the Instagram app build that config.py's IG_DEVICE reads from the
 # library, so bumping this is how that build stays current.
-instagrapi==3.1.0
+instagrapi==3.2.26
 
 # Imported directly by services/ig_client.py to build the TLS trust store,
 # so it must be declared rather than relied on as a requests transitive dep.
@@ -30,8 +30,9 @@ click==8.4.1
 # but it is imported on startup. 0.0.30 carried two advisories; 0.0.32 has none.
 python-multipart==0.0.32
 aiofiles==25.1.0
-# Not imported here; instagrapi needs it. 12.3.0 is the newest release this
-# setup can take: Pillow 13 needs Python 3.11+ (start.bat runs 3.10) and
-# instagrapi 3.1.x requires Pillow<13. Moving to 13 means Python 3.11+ and
-# instagrapi 3.2.x together, so Dependabot's lone 13.0.0 bump cannot install.
-pillow==12.3.0
+# Never imported by this app: instagrapi requires it (it only opens images
+# when uploading photos/videos, which this app never does). Pinned here anyway
+# so the installed version is exact and auditable like everything else.
+# Pillow 13 needs Python 3.11+, and instagrapi 3.2.x is the line that accepts
+# it (3.1.x requires Pillow<13), so the three move together.
+pillow==13.0.0

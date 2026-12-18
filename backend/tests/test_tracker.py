@@ -1,12 +1,12 @@
 """Scan-logic regression tests.
 
-Run from the backend directory:  py -3.10 -m pytest tests -q
+Run from the backend directory:  py -3.14 -m pytest tests -q
 These use a throwaway SQLite file and a stubbed Instagram layer, so they never
 touch the network or the real database.
 """
 import sys
 import tempfile
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -258,15 +258,15 @@ def test_scan_cooldown(scan_env, monkeypatch):
     with db.db() as conn:
         conn.execute(
             "UPDATE scan_history SET status='completed', started_at=?, completed_at=?",
-            ((datetime.utcnow() - timedelta(minutes=40)).isoformat(),
-             (datetime.utcnow() - timedelta(minutes=5)).isoformat()),
+            ((db.utcnow() - timedelta(minutes=40)).isoformat(),
+             (db.utcnow() - timedelta(minutes=5)).isoformat()),
         )
     with pytest.raises(tracker.ScanTooSoon):
         check()
 
     with db.db() as conn:
         conn.execute("UPDATE scan_history SET completed_at=?",
-                     ((datetime.utcnow() - timedelta(minutes=25)).isoformat(),))
+                     ((db.utcnow() - timedelta(minutes=25)).isoformat(),))
     check()
 
 

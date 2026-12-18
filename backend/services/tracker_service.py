@@ -48,7 +48,7 @@ def check_scan_allowed() -> None:
         return
 
     earliest = previous + timedelta(minutes=MIN_SCAN_INTERVAL_MINUTES)
-    remaining = earliest - datetime.utcnow()
+    remaining = earliest - db.utcnow()
     if remaining.total_seconds() > 0:
         minutes = max(1, round(remaining.total_seconds() / 60))
         raise ScanTooSoon(

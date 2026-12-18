@@ -1,11 +1,20 @@
 import sqlite3
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from config import DB_PATH
 
 logger = logging.getLogger(__name__)
+
+
+def utcnow() -> datetime:
+    """Current UTC time as a naive datetime, the form every stored timestamp uses.
+
+    Same value and isoformat() as the utcnow() it replaces, which
+    Python 3.12+ deprecates and plans to remove.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def get_connection():
@@ -145,7 +154,7 @@ def save_account(pk: str, username: str, full_name: str, profile_pic_url: str):
                 full_name=excluded.full_name,
                 profile_pic_url=excluded.profile_pic_url,
                 updated_at=excluded.updated_at
-        """, (pk, username, full_name, profile_pic_url, datetime.utcnow().isoformat()))
+        """, (pk, username, full_name, profile_pic_url, utcnow().isoformat()))
 
 
 def get_account():
@@ -173,7 +182,7 @@ def save_follower_snapshot(scan_id: int, users: list[dict],
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO follower_snapshots (scan_id, taken_at, follower_count) VALUES (?,?,?)",
-            (scan_id, datetime.utcnow().isoformat(), len(users))
+            (scan_id, utcnow().isoformat(), len(users))
         )
         snapshot_id = cur.lastrowid
         conn.executemany(
@@ -192,7 +201,7 @@ def save_following_snapshot(scan_id: int, users: list[dict]) -> int:
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO following_snapshots (scan_id, taken_at, following_count) VALUES (?,?,?)",
-            (scan_id, datetime.utcnow().isoformat(), len(users))
+            (scan_id, utcnow().isoformat(), len(users))
         )
         snapshot_id = cur.lastrowid
         conn.executemany(
@@ -274,7 +283,7 @@ def save_event(user_pk: str, username: str, full_name: str, profile_pic_url: str
         """, (
             user_pk, username, full_name, profile_pic_url,
             event_type, 1 if still_following else 0,
-            datetime.utcnow().isoformat(),
+            utcnow().isoformat(),
             json.dumps(details) if details else None
         ))
 
@@ -360,7 +369,7 @@ def get_events(event_type: str = None, limit: int = 200,
 
 def event_exists_today(user_pk: str, event_type: str) -> bool:
     """Check if this event type was already recorded for user today."""
-    today = datetime.utcnow().date().isoformat()
+    today = utcnow().date().isoformat()
     with db() as conn:
         row = conn.execute(
             "SELECT id FROM events WHERE user_pk=? AND event_type=? AND detected_at LIKE ?",
@@ -447,7 +456,7 @@ def sync_returned(follower_pks: set[str]) -> int:
                AND event_type IN ({placeholders})
                AND user_pk IN (SELECT user_pk FROM _current_followers)
             """,
-            (datetime.utcnow().isoformat(), *DEPARTURE_TYPES),
+            (utcnow().isoformat(), *DEPARTURE_TYPES),
         )
         changed = cur.rowcount
         conn.execute("DROP TABLE _current_followers")
@@ -507,7 +516,7 @@ def create_scan() -> int:
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO scan_history (started_at, status) VALUES (?,?)",
-            (datetime.utcnow().isoformat(), "running")
+            (utcnow().isoformat(), "running")
         )
         return cur.lastrowid
 
@@ -516,7 +525,7 @@ def complete_scan(scan_id: int, new_followers: int, lost_followers: int):
     with db() as conn:
         conn.execute(
             "UPDATE scan_history SET status='completed', completed_at=?, new_followers=?, lost_followers=? WHERE id=?",
-            (datetime.utcnow().isoformat(), new_followers, lost_followers, scan_id)
+            (utcnow().isoformat(), new_followers, lost_followers, scan_id)
         )
 
 
@@ -524,7 +533,7 @@ def fail_scan(scan_id: int, error: str):
     with db() as conn:
         conn.execute(
             "UPDATE scan_history SET status='failed', completed_at=?, error_message=? WHERE id=?",
-            (datetime.utcnow().isoformat(), error, scan_id)
+            (utcnow().isoformat(), error, scan_id)
         )
 
 

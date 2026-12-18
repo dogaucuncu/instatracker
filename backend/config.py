@@ -109,7 +109,7 @@ try:
         if k in ("app_version", "version_code", "bloks_versioning_id")
     }
 except Exception:  # pragma: no cover - only if the library moves its table
-    # instagrapi 3.1.0's shipped default, kept verbatim so config stays
+    # instagrapi's shipped default (same in 3.1.0 and 3.2.26), kept verbatim so config stays
     # importable if a future release renames APP_SETTINGS.
     _APP_BUILD = {
         "app_version": "449.0.0.52.84",

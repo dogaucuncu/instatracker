@@ -18,7 +18,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 # pytest is a development dependency (backend/requirements-dev.txt), so it may
-# live in a virtual environment someone added, or in the Python 3.10 that
+# live in a virtual environment someone added, or in the Python 3.14 that
 # start.bat uses. Take the first interpreter that can actually import it.
 INTERPRETER=""
 for candidate in \
@@ -28,16 +28,17 @@ for candidate in \
   "venv/bin/python"
 do
   if [ -x "$candidate" ] && "$candidate" -c "import pytest" >/dev/null 2>&1; then
-    INTERPRETER="$candidate"
+    # Relative to backend/, which the suite is run from below.
+    INTERPRETER="../$candidate"
     break
   fi
 done
 
 if [ -z "$INTERPRETER" ]; then
-  # The Windows launcher pins the same 3.10 the application runs on; plain
+  # The Windows launcher pins the same 3.14 the application runs on; plain
   # "python" on Windows can be the Store stub, so it comes last.
-  if command -v py >/dev/null 2>&1 && py -3.10 -c "import pytest" >/dev/null 2>&1; then
-    INTERPRETER="py -3.10"
+  if command -v py >/dev/null 2>&1 && py -3.14 -c "import pytest" >/dev/null 2>&1; then
+    INTERPRETER="py -3.14"
   elif command -v python3 >/dev/null 2>&1 && python3 -c "import pytest" >/dev/null 2>&1; then
     INTERPRETER="python3"
   elif command -v python >/dev/null 2>&1 && python -c "import pytest" >/dev/null 2>&1; then
@@ -47,7 +48,7 @@ fi
 
 if [ -z "$INTERPRETER" ]; then
   echo "pytest bulunamadı, bu yüzden hiçbir test çalıştırılmadı." >&2
-  echo "Kur:  py -3.10 -m pip install -r backend/requirements-dev.txt --trusted-host pypi.org --trusted-host files.pythonhosted.org" >&2
+  echo "Kur:  py -3.14 -m pip install -r backend/requirements-dev.txt --trusted-host pypi.org --trusted-host files.pythonhosted.org" >&2
   exit 1
 fi
 

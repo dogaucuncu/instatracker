@@ -4,7 +4,7 @@
 
 **Instagram takipçi değişikliklerini gerçek zamanlı takip eden, yerel çalışan açık kaynak araç.**
 
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](LICENSE)
@@ -32,7 +32,7 @@
 
 ### Gereksinimler
 
-- **Python 3.10+** → [python.org](https://python.org/downloads)
+- **Python 3.14** (en az 3.11; Pillow 13 ve instagrapi 3.2 bunu istiyor) → [python.org](https://python.org/downloads)
 - **pip** (Python ile birlikte gelir)
 
 ### Windows — Tek Tıkla Başlat
@@ -42,7 +42,7 @@ start.bat dosyasına çift tıklayın.
 ```
 
 `start.bat` otomatik olarak:
-1. Python 3.10'u kontrol eder
+1. Python 3.14'ü kontrol eder
 2. Gerekli tüm kütüphaneleri yükler
 3. Sunucuyu başlatır ve tarayıcıyı açar
 
@@ -164,7 +164,7 @@ instatracker/
 
 | Katman | Teknoloji |
 |---|---|
-| **Backend** | Python 3.10+, FastAPI, Uvicorn |
+| **Backend** | Python 3.14, FastAPI, Uvicorn |
 | **Instagram API** | [instagrapi](https://github.com/subzeroid/instagrapi) (gayri resmi) |
 | **Veritabanı** | SQLite (WAL modu, yerel) |
 | **Frontend** | Vanilla HTML / CSS / JavaScript |

@@ -30,4 +30,8 @@ click==8.4.1
 # but it is imported on startup. 0.0.30 carried two advisories; 0.0.32 has none.
 python-multipart==0.0.32
 aiofiles==25.1.0
-pillow==12.2.0
+# Not imported here; instagrapi needs it. 12.3.0 is the newest release this
+# setup can take: Pillow 13 needs Python 3.11+ (start.bat runs 3.10) and
+# instagrapi 3.1.x requires Pillow<13. Moving to 13 means Python 3.11+ and
+# instagrapi 3.2.x together, so Dependabot's lone 13.0.0 bump cannot install.
+pillow==12.3.0

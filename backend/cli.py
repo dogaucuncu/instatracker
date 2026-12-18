@@ -40,6 +40,9 @@ def _check_login():
 def cli():
     """🔍 InstaTracker — Instagram Takipçi Takip Sistemi"""
     db.init_db()
+    # Each account has its own database: open the signed-in one's, so commands
+    # that only read records (stats) show that account's.
+    ig.use_saved_account()
 
 
 @cli.command()
@@ -74,7 +77,6 @@ def login():
 def logout():
     """Çıkış yapın."""
     ig.logout()
-    db.clear_account()
     console.print("[green]✓ Çıkış yapıldı.[/]")
 
 
@@ -82,7 +84,7 @@ def logout():
 def status():
     """Giriş durumunu ve hesap bilgilerini göster."""
     account = db.get_account()
-    if account and ig.is_logged_in():
+    if account and (ig.is_logged_in() or ig.load_session()):
         stats = db.get_dashboard_stats()
         console.print(Panel(
             f"[bold]👤 @{account['username']}[/]\n"

@@ -1,8 +1,12 @@
+import os
 import sqlite3
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
+from pathlib import Path
+
+import config
 from config import DB_PATH
 
 logger = logging.getLogger(__name__)
@@ -28,6 +32,65 @@ def utcnow() -> datetime:
     Python 3.12+ deprecates and plans to remove.
     """
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def use_account(account_pk: str | None) -> Path:
+    """Point every later query at this account's own database file.
+
+    Called whenever an account is signed in (password login, 2FA, a reused
+    session), so the lists one account collects are only ever compared with
+    that same account's earlier lists. None goes back to the unassigned file.
+
+    The first time an account is seen, a database from before files were kept
+    per account is adopted as this account's history, unless it records a
+    different owner.
+    """
+    global DB_PATH
+    if not account_pk:
+        DB_PATH = config.DB_PATH
+    else:
+        target = config.db_path_for(str(account_pk))
+        if not target.exists():
+            _adopt_unassigned(config.DB_PATH, target, str(account_pk))
+        DB_PATH = target
+    init_db()
+    return DB_PATH
+
+
+def _adopt_unassigned(source: Path, target: Path, account_pk: str) -> None:
+    """Move a pre-per-account database into this account's file, if it is theirs.
+
+    Adopted when it holds at least one scan and either names this account as its
+    owner or names no one (signing out cleared the owner row). A file that names
+    another account is left where it is for that account to claim.
+    """
+    if not source.exists():
+        return
+    conn = sqlite3.connect(str(source))
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "scan_history" not in tables:
+            return
+        if not conn.execute("SELECT COUNT(*) FROM scan_history").fetchone()[0]:
+            return  # nothing in it worth keeping
+        owner = None
+        if "account" in tables:
+            row = conn.execute("SELECT pk FROM account WHERE id=1").fetchone()
+            owner = str(row[0]) if row else None
+        if owner is not None and owner != account_pk:
+            logger.info("Unassigned database belongs to account %s, not %s; left in place.", owner, account_pk)
+            return
+        # Fold the write-ahead log into the main file, so the file moved below
+        # is complete on its own.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    os.replace(source, target)
+    for suffix in ("-wal", "-shm"):
+        leftover = source.with_name(source.name + suffix)
+        if leftover.exists():
+            leftover.unlink()
+    logger.info("Existing database adopted as account %s's history (%s).", account_pk, target.name)
 
 
 def get_connection():
@@ -152,6 +215,19 @@ def init_db():
         if "assumed" not in columns:
             conn.execute("ALTER TABLE followers ADD COLUMN assumed INTEGER NOT NULL DEFAULT 0")
             logger.info("followers tablosuna assumed sütunu eklendi")
+
+        # events.window_start: the start of the span an event happened in, kept
+        # on the row instead of worked out from old snapshots on every read, so
+        # old snapshots can be deleted without losing any event's dates. Rows
+        # from before the column existed get it now, while every snapshot they
+        # refer to is still there.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
+        if "window_start" not in columns:
+            conn.execute("ALTER TABLE events ADD COLUMN window_start TEXT")
+            conn.execute(f"UPDATE events SET window_start = ({_WINDOW_START})")
+            logger.info("events tablosuna window_start sütunu eklendi")
+
+    close_interrupted_scans(config.STALE_SCAN_HOURS)
 
 
 # ── Account ──────────────────────────────────────────────────────────────────
@@ -362,14 +438,12 @@ def get_events(event_type: str | None = None, limit: int = 200,
     with db() as conn:
         if event_type:
             rows = conn.execute(
-                f"SELECT *, ({_WINDOW_START}) AS window_start FROM events"
-                f" WHERE event_type=?{closed} ORDER BY detected_at DESC LIMIT ?",
+                f"SELECT * FROM events WHERE event_type=?{closed} ORDER BY detected_at DESC LIMIT ?",
                 (event_type, limit)
             ).fetchall()
         else:
             rows = conn.execute(
-                f"SELECT *, ({_WINDOW_START}) AS window_start FROM events"
-                f" WHERE 1=1{closed} ORDER BY detected_at DESC LIMIT ?",
+                f"SELECT * FROM events WHERE 1=1{closed} ORDER BY detected_at DESC LIMIT ?",
                 (limit,)
             ).fetchall()
         result = []
@@ -379,6 +453,56 @@ def get_events(event_type: str | None = None, limit: int = 200,
             d["details"] = json.loads(d["details"]) if d.get("details") else None
             result.append(d)
         return result
+
+
+def record_window_starts() -> int:
+    """Store window_start on every event that does not have it yet.
+
+    Run by each scan after it records its events and before it is marked
+    completed, so the scan in progress is not counted as a sighting. Must run
+    before prune_snapshots(): the departure window is found in the snapshots.
+    """
+    with db() as conn:
+        cur = conn.execute(f"UPDATE events SET window_start = ({_WINDOW_START}) WHERE window_start IS NULL")
+        return cur.rowcount
+
+
+def prune_snapshots(keep: int) -> int:
+    """Delete all but the newest `keep` follower and following snapshots.
+
+    Their rows go with them (ON DELETE CASCADE). Returns the number of snapshots
+    deleted. Nothing reads an older snapshot once events carry their own
+    window_start; the newest one is the baseline for the next scan.
+    """
+    keep = max(1, keep)
+    deleted = 0
+    with db() as conn:
+        for table in ("follower_snapshots", "following_snapshots"):
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE id NOT IN "
+                f"(SELECT id FROM {table} ORDER BY id DESC LIMIT ?)",
+                (keep,),
+            )
+            deleted += cur.rowcount
+    return deleted
+
+
+def close_interrupted_scans(older_than_hours: float) -> int:
+    """Mark scans left on 'running' by a killed process as failed.
+
+    Only rows older than the threshold: a younger one may belong to a scan
+    another process (the CLI, or the server while the CLI starts) is really
+    running. completed_at stays empty, so the rate guard still measures from
+    when that scan began.
+    """
+    cutoff = (utcnow() - timedelta(hours=older_than_hours)).isoformat()
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE scan_history SET status='failed', error_message=? "
+            "WHERE status='running' AND started_at < ?",
+            ("Tarama yarıda kaldı: sunucu tarama sırasında kapandı.", cutoff),
+        )
+        return cur.rowcount
 
 
 def event_exists_today(user_pk: str, event_type: str) -> bool:

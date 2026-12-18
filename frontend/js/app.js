@@ -307,9 +307,22 @@ for (const id of ['btn-back-code', 'btn-back-device']) {
 $('btn-logout').addEventListener('click', async () => {
   // Cleared first, so the 401s of requests still in flight are not read as
   // the session expiring on its own.
+  const account = state.account;
   state.account = null;
   stopPolling();
-  await api.logout().catch(() => {});
+  try {
+    await api.logout();
+  } catch (err) {
+    if (err.status === 409) {
+      // A scan holds the Instagram session; signing out under it would cut it
+      // off halfway. Stay in, and keep following the scan.
+      state.account = account;
+      toast(err.message || 'Tarama sürerken çıkış yapılamaz.', 'problem', 8000);
+      resumeScanIfRunning();
+      return;
+    }
+    // Anything else (server gone): the local sign-out still goes ahead.
+  }
   showGate();
   showStep('step-password');
   $('inp-username').focus();
@@ -721,6 +734,9 @@ function pollScan() {
       await loadTab(state.activeTab);
     } else if (res.status === 'error') {
       toast('Tarama hatası: ' + (res.message || 'bilinmeyen'), 'problem', 8000);
+      // A scan that ended the session (Instagram signed it out) leaves the
+      // server signed out too: the 401 this answers takes the user to sign-in.
+      await loadStats();
     }
   }
 

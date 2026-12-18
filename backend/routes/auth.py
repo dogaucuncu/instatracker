@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from fastapi import APIRouter, HTTPException
 from models import LoginRequest, TwoFARequest
 from services import instagram_service as ig
@@ -6,6 +7,20 @@ import database as db
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+@contextmanager
+def _holding(what: str):
+    """Hold the Instagram client (ig.exclusive), answering 409 while a scan has it.
+
+    A login replaces the shared client and switches the database, and a logout
+    drops both: neither may happen under a running scan.
+    """
+    try:
+        with ig.exclusive(what):
+            yield
+    except ig.Busy as e:
+        raise HTTPException(409, str(e))
 
 
 def _get_and_save_account_info():
@@ -70,16 +85,16 @@ def login(req: LoginRequest):
     if not req.username or not req.password:
         raise HTTPException(400, "Kullanıcı adı ve şifre gerekli.")
 
-    result = ig.login(req.username.strip(), req.password)
+    with _holding("giriş"):
+        result = ig.login(req.username.strip(), req.password)
+        if result["status"] == "ok":
+            try:
+                info = _get_and_save_account_info()
+                return {"status": "ok", "account": info}
+            except Exception as e:
+                raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
 
-    if result["status"] == "ok":
-        try:
-            info = _get_and_save_account_info()
-            return {"status": "ok", "account": info}
-        except Exception as e:
-            raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
-
-    elif result["status"] == "2fa_required":
+    if result["status"] == "2fa_required":
         return {"status": "2fa_required", "message": "2FA kodu gerekli. Lütfen doğrulama kodunuzu girin."}
 
     elif result["status"] == "challenge_required":
@@ -101,16 +116,16 @@ def challenge_retry():
     Called after user approves the device notification on their phone.
     Retries the login to check if challenge was resolved.
     """
-    result = ig.retry_challenge()
+    with _holding("giriş"):
+        result = ig.retry_challenge()
+        if result["status"] == "ok":
+            try:
+                info = _get_and_save_account_info()
+                return {"status": "ok", "account": info}
+            except Exception as e:
+                raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
 
-    if result["status"] == "ok":
-        try:
-            info = _get_and_save_account_info()
-            return {"status": "ok", "account": info}
-        except Exception as e:
-            raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
-
-    elif result["status"] == "challenge_still_pending":
+    if result["status"] == "challenge_still_pending":
         return {"status": "challenge_still_pending", "message": result.get("message")}
 
     elif result["status"] == "2fa_required":
@@ -126,21 +141,20 @@ def verify_2fa(req: TwoFARequest):
     if not req.code:
         raise HTTPException(400, "Doğrulama kodu gerekli.")
 
-    result = ig.verify_2fa(req.code.strip())
-
-    if result["status"] == "ok":
-        try:
-            info = _get_and_save_account_info()
-            return {"status": "ok", "account": info}
-        except Exception as e:
-            raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
-    else:
-        raise HTTPException(401, result.get("message", "2FA doğrulama başarısız."))
+    with _holding("giriş"):
+        result = ig.verify_2fa(req.code.strip())
+        if result["status"] == "ok":
+            try:
+                info = _get_and_save_account_info()
+                return {"status": "ok", "account": info}
+            except Exception as e:
+                raise HTTPException(500, f"Hesap bilgileri alınamadı: {e}")
+    raise HTTPException(401, result.get("message", "2FA doğrulama başarısız."))
 
 
 @router.post("/logout")
 def logout():
-    """Logout and clear session."""
-    ig.logout()
-    db.clear_account()
+    """Sign out. The account's own database, owner row included, stays as it is."""
+    with _holding("çıkış"):
+        ig.logout()
     return {"status": "ok", "message": "Çıkış yapıldı."}

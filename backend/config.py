@@ -8,8 +8,18 @@ BASE_DIR = Path(__file__).parent.parent
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
-# Database
+# Database. Every Instagram account gets its own file, so two accounts' lists
+# never meet: comparing one account's followers against another's would make
+# everyone look like they left and send a per-person check for each of them.
+# DB_PATH is the file in use before anyone has signed in, and the name older
+# versions kept every account's data under; database.use_account() switches to
+# the account's own file and adopts this one into it once.
 DB_PATH = DATA_DIR / "instatracker.db"
+
+
+def db_path_for(account_pk: str) -> Path:
+    """The database file that belongs to one Instagram account."""
+    return DATA_DIR / f"instatracker-{account_pk}.db"
 
 # Session file
 SESSION_FILE = DATA_DIR / "session.json"
@@ -48,6 +58,36 @@ SCAN_PAUSE_MAX_DELAY = 20.0
 # multi-day "Daha Sonra Tekrar Dene" restriction, so the app refuses to do it
 # back-to-back. Set to 0 to disable the guard.
 MIN_SCAN_INTERVAL_MINUTES = 20
+
+# Ceiling on per-person checks in one scan. Each person missing from the list
+# costs two individual profile requests (status, then "do they still follow
+# me?"), and an unbounded run of those is exactly what scraping looks like: a
+# listing that came back short by 1,300 people meant 2,600 lookups over several
+# hours. Anyone beyond the ceiling stays in the snapshot unverified and is
+# looked at by a later scan.
+MAX_PERSON_CHECKS_PER_SCAN = 25
+
+# When more people are missing than both the ceiling above and this share of
+# the previous list, the listing itself is suspect (a short page, a soft block)
+# rather than a real wave of departures. The scan then asks Instagram for the
+# account's own follower count once, and only carries on if the list it got is
+# about that long.
+SUSPICIOUS_LOSS_SHARE = 0.2
+
+# How close the fetched list must be to the follower count the profile reports
+# to count as complete. Profile counts lag slightly and include accounts the
+# list leaves out, hence the tolerance.
+LISTING_COMPLETE_SHARE = 0.9
+
+# Snapshots kept per account. Each scan stores both full lists (about 1 MB for a
+# few thousand accounts); nothing reads anything but the latest once events
+# have their dates recorded, so older ones are deleted.
+SNAPSHOTS_TO_KEEP = 30
+
+# A scan row still marked "running" after this long belongs to a process that
+# was killed mid-scan. Older rows are closed as interrupted on startup; younger
+# ones are left alone, since another process (the CLI) may really be running.
+STALE_SCAN_HOURS = 3
 
 # Longer pacing for the more sensitive per-user requests (status checks on
 # lost followers, unfollows). Individual user_info lookups are the calls that

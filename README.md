@@ -106,11 +106,15 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8000
 **Tarama hakkında:**
 - Bir tarama **birkaç dakika** sürer. İstekler arasında bilerek beklenir; hızlandırmak hesabın kısıtlanmasına yol açar.
 - İki tarama arasında **en az 20 dakika** olmalı (`backend/config.py` → `MIN_SCAN_INTERVAL_MINUTES`). Arka arkaya tam liste çekmek Instagram'ın "Daha Sonra Tekrar Dene" kısıtlamasının en yaygın sebebidir. Bu kural hem web arayüzü hem CLI için geçerlidir.
-- Tarama sunucuda çalışır: sayfayı yenileseniz ya da tarayıcı sekmesini kapatıp yeniden açsanız da devam eder ve arayüz kaldığı yerden izler. `start.bat` penceresini kapatırsanız sunucuyla birlikte tarama da durur.
+- Tarama sunucuda çalışır: sayfayı yenileseniz ya da tarayıcı sekmesini kapatıp yeniden açsanız da devam eder ve arayüz kaldığı yerden izler. `start.bat` penceresini kapatırsanız sunucuyla birlikte tarama da durur; yarıda kalan tarama, sunucu bir sonraki açılışında "başarısız" olarak kapatılır.
+- Listeden kaybolan her kişi, gerçekten ayrıldığından emin olmak için Instagram'a tek tek sorulur. Bir taramada **en çok 25 kişi** sorgulanır (`MAX_PERSON_CHECKS_PER_SCAN`); kalanlar sonraki taramalarda denetlenir.
+- Liste bir anda olağandışı kısalırsa, profildeki takipçi sayısıyla karşılaştırılır. Liste eksik gelmişse tarama hiçbir şey kaydetmeden durur ve kimse tek tek sorgulanmaz.
+- Tarama sürerken takipten çıkma, giriş ve çıkış yapılamaz (aynı anda Instagram'a iki işlem gitmez); tarama bitince tekrar deneyin.
+- Instagram oturumu tarama sırasında sona ererse uygulama giriş ekranına döner; kayıtlarınız yerinde kalır.
 
 ### Terminal (CLI) Kullanımı
 
-CLI, web arayüzüyle aynı veritabanını ve oturumu kullanır. Aşağıdaki komutlar Manuel Kurulum'daki sanal ortamı varsayar. uv ile çalıştırmak için `python cli.py ...` yerine `uv run --no-project --python 3.14 --with-requirements requirements.txt -- python cli.py ...` yazın.
+CLI, web arayüzüyle aynı veritabanını ve oturumu kullanır (oturum açık olan hesabın veritabanını). Aşağıdaki komutlar Manuel Kurulum'daki sanal ortamı varsayar. uv ile çalıştırmak için `python cli.py ...` yerine `uv run --no-project --python 3.14 --with-requirements requirements.txt -- python cli.py ...` yazın.
 
 ```bash
 cd backend
@@ -178,7 +182,7 @@ instatracker/
 │       ├── app.js               # Arayüz mantığı
 │       └── api.js               # Backend API istemcisi
 ├── data/                        # Çalışma zamanı verisi (git'e eklenmez)
-│   ├── instatracker.db          # SQLite veritabanı
+│   ├── instatracker-<id>.db     # Her Instagram hesabının kendi SQLite veritabanı
 │   └── session.json             # Instagram oturum dosyası
 ├── .claude/verify.sh            # Testler + tip denetimi (tek komut)
 ├── start.bat                    # Windows tek tıkla başlatıcı (uv)
@@ -205,7 +209,9 @@ instatracker/
 
 - ✅ Tüm veriler **yalnızca kendi bilgisayarınızda** saklanır
 - ✅ Şifreniz hiçbir zaman veritabanına yazılmaz
-- ✅ Instagram oturumu `data/session.json` dosyasında yerel olarak tutulur
+- ✅ Instagram oturumu `data/session.json` dosyasında yerel olarak tutulur. Çıkış yapınca oturum bilgileri silinir, cihaz kimliği kalır: sonraki giriş Instagram'ın tanıdığı aynı telefondan gelir
+- ✅ Her Instagram hesabının kayıtları ayrı bir dosyada tutulur (`data/instatracker-<hesap-id>.db`); hesap değiştirince listeler birbirine karışmaz
+- ✅ Kayıt dosyası sınırsız büyümez: yalnızca son 30 taramanın listeleri saklanır (olaylar ve tarama geçmişi silinmez)
 - ✅ İstekler arasında rastgele bekleme, sayfalar arası "okuma molası" ve taramalar arasında zorunlu bekleme süresi ile bot tespiti azaltılır
 - ✅ Yalnızca mobil (private) API kullanılır; oturum çerezi hiçbir zaman web arayüzüne taşınmaz
 - ✅ TLS sertifikaları doğrulanır (işletim sistemi sertifika deposu + certifi)

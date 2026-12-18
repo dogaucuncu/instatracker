@@ -1,6 +1,8 @@
 import time
 import random
 import logging
+import threading
+from contextlib import contextmanager
 from functools import wraps
 from typing import Optional
 from pathlib import Path
@@ -21,6 +23,7 @@ from instagrapi.exceptions import (
     RateLimitError,
 )
 
+import database as db
 from services.ig_client import HardenedClient
 from config import (
     SESSION_FILE,
@@ -58,6 +61,37 @@ FATAL_SCAN_ERRORS = (
 
 # Global client instance
 _client: Optional[HardenedClient] = None
+
+# One Instagram operation at a time. The client is a single shared object (one
+# HTTP session, one navigation chain, one "last response"), and the web routes
+# run in parallel threads: an unfollow sent while a scan was paging through the
+# follower list put two requests on the wire at once — not something one phone
+# does — and the two operations overwrote each other's request pacing.
+_operation_lock = threading.Lock()
+
+
+class Busy(Exception):
+    """Another Instagram operation (usually a scan) is in progress."""
+
+
+@contextmanager
+def exclusive(what: str):
+    """Hold the Instagram client for one operation, or raise Busy at once.
+
+    Never waits: a scan takes minutes, and a request that queued behind it
+    would surprise the user long after they gave up on it.
+    """
+    if not _operation_lock.acquire(blocking=False):
+        raise Busy(f"Şu an başka bir Instagram işlemi (büyük ihtimalle tarama) sürüyor; {what} için o bitince tekrar deneyin.")
+    try:
+        yield
+    finally:
+        _operation_lock.release()
+
+
+def busy() -> bool:
+    """True while an Instagram operation holds the client."""
+    return _operation_lock.locked()
 # Store pending 2FA state
 _pending_2fa: dict = {}
 # Store pending challenge (device approval) state
@@ -68,6 +102,18 @@ import json
 
 # device codenames known to be instagrapi's flagged default fingerprint
 _LEGACY_DEFAULT_DEVICES = {None, "", "devitron"}
+
+# The parts of session.json that identify the phone rather than the login.
+# They outlive a sign-out: the next password login must come from the same,
+# already-known device, or Instagram sees a brand-new phone and challenges it.
+# "mid" belongs here too: it is Instagram's machine id for this install, so
+# dropping it would make the phone look new no matter how stable the rest of
+# the fingerprint is.
+_DEVICE_KEYS = frozenset({
+    "uuids", "device_settings", "country", "country_code",
+    "locale", "timezone_offset", "user_agent", "mid",
+    "ig_www_claim",
+})
 
 
 def _apply_ig_profile(cl: HardenedClient) -> None:
@@ -177,16 +223,7 @@ def _new_client() -> HardenedClient:
             device = settings.get("device_settings") or {}
             is_legacy_default = device.get("device") in _LEGACY_DEFAULT_DEVICES
             # Only load device fingerprint fields, NOT auth/session tokens.
-            # "mid" belongs here too: it is Instagram's machine id for this
-            # install, so dropping it on every password login would make the
-            # phone look brand new no matter how stable the rest of the
-            # fingerprint is.
-            device_keys = {
-                "uuids", "device_settings", "country", "country_code",
-                "locale", "timezone_offset", "user_agent", "mid",
-                "ig_www_claim",
-            }
-            device_settings = {k: v for k, v in settings.items() if k in device_keys}
+            device_settings = {k: v for k, v in settings.items() if k in _DEVICE_KEYS}
             if device_settings and not is_legacy_default:
                 cl.set_settings(device_settings)
                 if _sync_app_version(cl):
@@ -216,6 +253,16 @@ def _new_client() -> HardenedClient:
 
 def get_client() -> Optional[HardenedClient]:
     return _client
+
+
+def _activate(cl: HardenedClient) -> None:
+    """Make cl the signed-in client and open that account's own database."""
+    global _client
+    _client = cl
+    if cl.user_id:
+        db.use_account(str(cl.user_id))
+    else:  # pragma: no cover - instagrapi sets user_id on every successful login
+        logger.warning("Signed in without a user id; keeping the unassigned database.")
 
 
 def is_logged_in() -> bool:
@@ -264,7 +311,7 @@ def load_session() -> bool:
         cl.reset_navigation()
         cl.navigate("feed_timeline")
         cl.get_timeline_feed("warm_start_fetch")
-        _client = cl
+        _activate(cl)
         logger.info("Session reused for user_id=%s (no re-login).", cl.user_id)
         return True
     except LoginRequired:
@@ -273,6 +320,23 @@ def load_session() -> bool:
     except Exception as e:
         logger.warning("Failed to reuse session: %s", e)
         return False
+
+
+def use_saved_account() -> bool:
+    """Open the database of the account session.json is signed in as, offline.
+
+    For the CLI's read-only commands, which show stored records and need not
+    talk to Instagram. True if a signed-in account was found.
+    """
+    try:
+        settings = json.loads(SESSION_FILE.read_text())
+        account_pk = (settings.get("authorization_data") or {}).get("ds_user_id")
+    except Exception:
+        return False
+    if not account_pk:
+        return False
+    db.use_account(str(account_pk))
+    return True
 
 
 def login(username: str, password: str) -> dict:
@@ -289,7 +353,7 @@ def login(username: str, password: str) -> dict:
     logger.info("Login attempt using: %s", cl.user_agent)
     try:
         cl.login(username, password)
-        _client = cl
+        _activate(cl)
         _save_session()
         return {"status": "ok"}
     except TwoFactorRequired as e:
@@ -302,7 +366,15 @@ def login(username: str, password: str) -> dict:
         elif hasattr(cl, "last_json") and cl.last_json:
             two_factor_info = cl.last_json.get("two_factor_info", {})
 
-        logger.info("TwoFactorRequired for @%s — info: %s", username, two_factor_info)
+        # Only which methods are on: the rest of two_factor_info carries the
+        # (partly masked) phone number and one-time identifiers.
+        logger.info(
+            "TwoFactorRequired for @%s — sms=%s totp=%s whatsapp=%s push=%s", username,
+            bool(two_factor_info.get("sms_two_factor_on")),
+            bool(two_factor_info.get("totp_two_factor_on")),
+            bool(two_factor_info.get("whatsapp_two_factor_on")),
+            bool(two_factor_info.get("pending_trusted_notification")),
+        )
 
         # Check if any code-based method is available
         has_sms   = bool(two_factor_info.get("sms_two_factor_on"))
@@ -426,7 +498,7 @@ def verify_2fa(code: str) -> dict:
         cl.last_login = time.time()
         
         # Save session BEFORE login_flow — the auth token is already valid
-        _client = cl
+        _activate(cl)
         _pending_2fa = {}
         _pending_challenge = {}
         _save_session()
@@ -443,8 +515,15 @@ def verify_2fa(code: str) -> dict:
         
         return {"status": "ok"}
     except Exception as e:
-        response_text = getattr(cl.last_response, 'text', '') if hasattr(cl, 'last_response') else ''
-        logger.error("2FA code error for @%s: %s | Response: %s", username, e, response_text)
+        # Status and Instagram's own error fields only: the full body of a
+        # login response can carry session data.
+        last = getattr(cl, "last_json", None)
+        keep = ("message", "error_type", "status")
+        logger.error(
+            "2FA code error for @%s: %s | HTTP %s %s", username, e,
+            getattr(getattr(cl, "last_response", None), "status_code", None),
+            {k: last.get(k) for k in keep if k in last} if isinstance(last, dict) else {},
+        )
         return {"status": "error", "message": "Doğrulama kodu hatalı veya süresi dolmuş. Lütfen tekrar deneyin."}
 
 
@@ -475,13 +554,14 @@ def retry_challenge() -> dict:
                     "trusted_notification_polling_nonces": f'["{nonce}"]',
                 }
                 res = cl.private_request("two_factor/check_trusted_notification_status/", data)
-                logger.info("check_trusted_notification_status response: %s", res)
+                logger.info("check_trusted_notification_status: review_status=%s", res.get("review_status"))
                 
                 if res.get("review_status") == 1:
                     logger.info("Trusted notification approved — finalizing session.")
                     
                     auth_header = cl.last_response.headers.get("ig-set-authorization")
-                    logger.info("Auth header after approval: %s", auth_header[:20] if auth_header else "None")
+                    # Never log the header itself, not even a prefix of it.
+                    logger.info("Auth header after approval: %s", "present" if auth_header else "absent")
                     
                     if auth_header:
                         cl.authorization_data = cl.parse_authorization(auth_header)
@@ -489,7 +569,7 @@ def retry_challenge() -> dict:
                     # Check if client already has auth set (instagrapi may have set it)
                     if cl.authorization or auth_header or res.get("logged_in_user"):
                         cl.last_login = time.time()
-                        _client = cl
+                        _activate(cl)
                         _pending_2fa = {}
                         _pending_challenge = {}
                         _save_session()
@@ -526,7 +606,7 @@ def retry_challenge() -> dict:
                             if auth_header:
                                 cl.authorization_data = cl.parse_authorization(auth_header)
                             cl.last_login = time.time()
-                            _client = cl
+                            _activate(cl)
                             _pending_2fa = {}
                             _pending_challenge = {}
                             _save_session()
@@ -581,7 +661,7 @@ def retry_challenge() -> dict:
 
     try:
         cl.login(username, password)
-        _client = cl
+        _activate(cl)
         _pending_challenge = {}
         _pending_2fa = {}
         _save_session()
@@ -608,18 +688,50 @@ def retry_challenge() -> dict:
 
 
 def logout():
-    """Logout and clear session."""
+    """Sign out: end the session at Instagram and forget it here.
+
+    The device fingerprint stays in session.json (see _DEVICE_KEYS). Deleting
+    the whole file, as this used to, made the next login come from a phone
+    Instagram had never seen.
+    """
     global _client
     if _client:
         try:
             _client.logout()
         except Exception:
             pass
-        _client = None
+    _forget_login()
+
+
+def invalidate_session() -> None:
+    """Instagram says this session is no longer valid (LoginRequired).
+
+    Drop it, keeping the device, so the app stops presenting itself as signed in
+    and the next request sends the user back to the sign-in screen, instead of
+    every later scan failing on the same dead token.
+    """
+    logger.warning("Instagram session is no longer valid; signing out locally (device kept).")
+    _forget_login()
+
+
+def _forget_login() -> None:
+    """Drop the signed-in client and every login secret, keeping the device."""
+    global _client
+    _client = None
+    db.use_account(None)
+    if not SESSION_FILE.exists():
+        return
     try:
+        settings = json.loads(SESSION_FILE.read_text())
+        device = {k: v for k, v in settings.items() if k in _DEVICE_KEYS}
+    except Exception as e:
+        logger.warning("Session file unreadable (%s); removing it.", e)
         SESSION_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
+        return
+    if device:
+        SESSION_FILE.write_text(json.dumps(device, indent=4))
+    else:
+        SESSION_FILE.unlink(missing_ok=True)
 
 
 def _save_session():
@@ -687,6 +799,28 @@ def open_app() -> None:
         # Anything else here is cosmetic — a slow or empty feed is no reason to
         # abandon a scan.
         logger.warning("Timeline warm-up failed (continuing): %s", e)
+
+
+@_with_delays(SCAN_MIN_DELAY, SCAN_MAX_DELAY)
+def get_own_follower_count() -> Optional[int]:
+    """The follower count Instagram shows on this account's own profile.
+
+    One request, made only when a listing looks far too short: it is how a scan
+    tells "the list came back incomplete" from "many people really left".
+    Returns None when it cannot be read; Instagram telling us to stop is raised.
+    """
+    if not _client:
+        raise RuntimeError("Not logged in")
+    _client.navigate("self_profile")
+    try:
+        info = _client.user_info_v1(str(_client.user_id))
+    except FATAL_SCAN_ERRORS:
+        raise
+    except Exception as e:
+        logger.warning("Could not read own follower count: %s", e)
+        return None
+    count = getattr(info, "follower_count", None)
+    return count if isinstance(count, int) else None
 
 
 def _page_pause(page_index: int) -> None:

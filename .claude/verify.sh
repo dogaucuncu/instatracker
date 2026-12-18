@@ -9,7 +9,7 @@
 #
 # The suite is safe to run on every turn: the tests use a throwaway SQLite file
 # in a temp directory and stub the Instagram layer, so they touch neither
-# data/instatracker.db nor the network.
+# the real data/ directory (tests/conftest.py) nor the network.
 #
 # Run it by hand the same way the hook does:  bash .claude/verify.sh
 

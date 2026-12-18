@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from instagrapi.exceptions import (
     ClientThrottledError,
     FeedbackRequired,
+    LoginRequired,
     PleaseWaitFewMinutes,
     RateLimitError,
 )
@@ -15,7 +16,11 @@ from services import instagram_service as ig
 from config import (
     INTER_FETCH_MIN_DELAY,
     INTER_FETCH_MAX_DELAY,
+    LISTING_COMPLETE_SHARE,
+    MAX_PERSON_CHECKS_PER_SCAN,
     MIN_SCAN_INTERVAL_MINUTES,
+    SNAPSHOTS_TO_KEEP,
+    SUSPICIOUS_LOSS_SHARE,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,6 +32,10 @@ class ScanTooSoon(Exception):
 
 class EmptyFetch(Exception):
     """Raised when Instagram returns an empty list that used to have entries."""
+
+
+class IncompleteFetch(Exception):
+    """Raised when the follower list came back far shorter than the profile says."""
 
 
 def check_scan_allowed() -> None:
@@ -76,6 +85,27 @@ def _reject_empty_fetch(label: str, fetched: list, previous_loader) -> None:
 
 
 def run_scan() -> dict:
+    """Run one scan while holding the Instagram client (see ig.exclusive).
+
+    Raises ig.Busy at once if another operation holds it, and ScanTooSoon if the
+    rate guard says no.
+    """
+    # Enforced here rather than only at the call sites, so no entry point can
+    # start a full enumeration without passing the rate guard.
+    check_scan_allowed()
+    with ig.exclusive("yeni bir tarama"):
+        # Checked again under the lock: two requests that both passed the
+        # check above must not both scan.
+        check_scan_allowed()
+        return _run_scan()
+
+
+def _listing_looks_incomplete(lost: int, previous: int) -> bool:
+    """Too many people missing at once to be ordinary departures."""
+    return lost > MAX_PERSON_CHECKS_PER_SCAN and lost > SUSPICIOUS_LOSS_SHARE * previous
+
+
+def _run_scan() -> dict:
     """
     Full scan, in two halves: everything that asks Instagram, then everything
     that writes.
@@ -85,10 +115,6 @@ def run_scan() -> dict:
     4. Save snapshots, refresh flags, record events
     Returns a summary dict.
     """
-    # Enforced here rather than only at the call sites, so no entry point can
-    # start a full enumeration without passing the rate guard.
-    check_scan_allowed()
-
     scan_id = db.create_scan()
     events_created = 0
 
@@ -154,6 +180,43 @@ def run_scan() -> dict:
 
         logger.info("[Scan %d] Lost: %d | New: %d", scan_id, len(lost_pks), len(new_pks))
 
+        # ── 3b. Is the list itself short? ──────────────────────────────────
+        # Each missing person costs two individual lookups. When far more are
+        # missing than ever leave at once, ask Instagram once how many
+        # followers the profile has: a list well short of that is an
+        # incomplete fetch, and checking every "missing" person would be hours
+        # of scraping-shaped traffic over people who never left.
+        if _listing_looks_incomplete(len(lost_pks), len(previous_follower_pks)):
+            expected = ig.get_own_follower_count()
+            fetched = len(current_followers)
+            if expected is None or fetched < LISTING_COMPLETE_SHARE * expected:
+                shown = "okunamadı" if expected is None else f"{expected} takipçi gösteriyor"
+                raise IncompleteFetch(
+                    f"Instagram takipçi listesini eksik döndürdü: liste {fetched} kişi "
+                    f"getirdi, önceki taramada {len(previous_follower_pks)} kişi vardı, "
+                    f"profil ise {shown}. Bu genellikle geçici bir kısıtlama işaretidir; "
+                    f"hiçbir veri kaydedilmedi ve kimse tek tek sorgulanmadı. Birkaç saat "
+                    f"sonra tekrar deneyin."
+                )
+            logger.info(
+                "[Scan %d] %d missing, but the list (%d) matches the profile count (%d): "
+                "real departures", scan_id, len(lost_pks), fetched, expected,
+            )
+
+        # At most MAX_PERSON_CHECKS_PER_SCAN people are looked up per scan. The
+        # rest stay in the snapshot unverified, like a check that could not
+        # answer, and a later scan meets them again. Random order, so people
+        # whom Instagram keeps omitting cannot take every slot scan after scan.
+        to_check = list(lost_pks)
+        random.shuffle(to_check)
+        deferred_pks = to_check[MAX_PERSON_CHECKS_PER_SCAN:]
+        to_check = to_check[:MAX_PERSON_CHECKS_PER_SCAN]
+        if deferred_pks:
+            logger.info(
+                "[Scan %d] Checking %d of %d missing people this scan; %d deferred",
+                scan_id, len(to_check), len(lost_pks), len(deferred_pks),
+            )
+
         # ── 4. Decide what each absence means ──────────────────────────────
         # Observe first, write afterwards. Nothing is stored until every
         # request to Instagram has answered, so a throttle or a crash halfway
@@ -164,7 +227,8 @@ def run_scan() -> dict:
         departures = []   # (user, event_type, status): to be recorded
         still_here = []   # Instagram confirmed they follow: kept as observed
         undecided = []    # the check could not answer: kept, flagged as assumed
-        for pk in lost_pks:
+        deferred = [previous_follower_map[pk] for pk in deferred_pks]  # not checked: same
+        for pk in to_check:
             user = previous_follower_map[pk]
             username = user["username"]
 
@@ -210,8 +274,8 @@ def run_scan() -> dict:
                 "profile_pic_url": user.get("profile_pic_url"),
             }
 
-        kept = [as_follower(u) for u in still_here + undecided]
-        assumed_pks = frozenset(as_follower(u)["pk"] for u in undecided)
+        kept = [as_follower(u) for u in still_here + undecided + deferred]
+        assumed_pks = frozenset(as_follower(u)["pk"] for u in undecided + deferred)
         db.save_follower_snapshot(scan_id, current_followers + kept, assumed_pks=assumed_pks)
         db.save_following_snapshot(scan_id, current_following)
 
@@ -265,6 +329,13 @@ def run_scan() -> dict:
             )
             events_created += 1
 
+        # Dates first, then pruning: an event's window is found in the old
+        # snapshots, and once it is stored on the event they can go.
+        db.record_window_starts()
+        pruned = db.prune_snapshots(SNAPSHOTS_TO_KEEP)
+        if pruned:
+            logger.info("[Scan %d] Deleted %d old snapshot(s)", scan_id, pruned)
+
         # ── 6. Complete scan ───────────────────────────────────────────────
         # Count what was recorded, not everyone the listing missed: the two
         # differ whenever a check cleared someone or could not answer, and the
@@ -290,6 +361,12 @@ def run_scan() -> dict:
                 f" {unverified} kişi doğrulanamadı; sonraki taramada yeniden "
                 f"denetlenecek."
             )
+        if deferred:
+            message += (
+                f" {len(deferred)} kişi bu taramada sorgulanmadı (tarama başına en "
+                f"çok {MAX_PERSON_CHECKS_PER_SCAN} kişi); sonraki taramalarda "
+                f"denetlenecek."
+            )
 
         return {
             "scan_id": scan_id,
@@ -298,6 +375,7 @@ def run_scan() -> dict:
             "lost_followers": lost_recorded,
             "missing_but_following": unconfirmed,
             "unverified": unverified,
+            "deferred": len(deferred),
             "returned": returned,
             "events_created": events_created,
             "message": message,
@@ -315,6 +393,19 @@ def run_scan() -> dict:
             "Instagram kullanmanız kısıtlamanın daha hızlı kalkmasına yardımcı olur."
         )
         db.fail_scan(scan_id, user_msg)
+        raise RuntimeError(user_msg) from e
+
+    except LoginRequired as e:
+        # The token is dead: every later request would fail the same way. Sign
+        # out locally (the device is kept) so the interface asks for a login
+        # instead of offering scans that cannot work. Recorded first, while the
+        # account's own database is still the one in use.
+        user_msg = (
+            "Instagram oturumu sona erdi; lütfen yeniden giriş yapın. "
+            "Kayıtlarınız yerinde duruyor."
+        )
+        db.fail_scan(scan_id, user_msg)
+        ig.invalidate_session()
         raise RuntimeError(user_msg) from e
 
     except Exception as e:

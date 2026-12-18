@@ -81,7 +81,11 @@ def unfollow_user(req: UnfollowRequest):
     """Unfollow a specific user."""
     _require_login()
 
-    success = ig.unfollow_user(req.user_pk)
+    try:
+        with ig.exclusive("takipten çıkma"):
+            success = ig.unfollow_user(req.user_pk)
+    except ig.Busy as e:
+        raise HTTPException(409, str(e))
     if success:
         # Update still_following flag in DB
         db.update_event_still_following(req.user_pk, False)

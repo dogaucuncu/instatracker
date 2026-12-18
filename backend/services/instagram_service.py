@@ -295,8 +295,10 @@ def login(username: str, password: str) -> dict:
     except TwoFactorRequired as e:
         # Check 2FA method — device approval or code-based?
         two_factor_info = {}
+        # instagrapi sets two_factor_info on the exception dynamically (from the
+        # response JSON), so it is not a declared attribute of the class.
         if hasattr(e, "two_factor_info"):
-            two_factor_info = e.two_factor_info or {}
+            two_factor_info = getattr(e, "two_factor_info") or {}
         elif hasattr(cl, "last_json") and cl.last_json:
             two_factor_info = cl.last_json.get("two_factor_info", {})
 
@@ -590,7 +592,7 @@ def retry_challenge() -> dict:
             "client": cl,
             "username": username,
             "password": password,
-            "two_factor_info": e.two_factor_info if hasattr(e, "two_factor_info") else {},
+            "two_factor_info": getattr(e, "two_factor_info", None) or {},
         }
         _pending_challenge = {}
         return {"status": "2fa_required"}
@@ -754,6 +756,11 @@ def _fetch_friendship_list(kind: str) -> list[dict]:
             },
         )
         page += 1
+        # private_request returns the raw Response only when asked to with
+        # return_response=True, which this call does not do; anything other
+        # than the decoded JSON object means the page cannot be read.
+        if not isinstance(result, dict):
+            raise ClientError(f"Unreadable {kind} page from Instagram")
 
         for raw in result.get("users") or []:
             user = _extract_user(raw)
@@ -819,7 +826,9 @@ def check_user_status(user_pk: str, username: str) -> str:
         raise RuntimeError("Not logged in")
     _client.navigate("profile")
     try:
-        info = _client.user_info_v1(int(user_pk))
+        # int() rejects anything that is not a numeric pk before it reaches
+        # the URL; instagrapi takes the id as a string.
+        info = _client.user_info_v1(str(int(user_pk)))
         if info:
             return "active"
         return "active"
@@ -899,7 +908,7 @@ def unfollow_user(user_pk: str) -> bool:
     if not _client:
         raise RuntimeError("Not logged in")
     try:
-        result = _client.user_unfollow(int(user_pk))
+        result = _client.user_unfollow(str(int(user_pk)))
         return result
     except Exception as e:
         logger.error("Error unfollowing %s: %s", user_pk, e)

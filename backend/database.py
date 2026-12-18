@@ -8,6 +8,19 @@ from config import DB_PATH
 logger = logging.getLogger(__name__)
 
 
+def _inserted_id(cur: sqlite3.Cursor) -> int:
+    """Row id of the INSERT just run on cur.
+
+    sqlite3 types lastrowid as Optional because it is None before any INSERT;
+    after one it is always set, so a None here means the statement did not
+    insert anything and carrying on would attach rows to a missing parent.
+    """
+    row_id = cur.lastrowid
+    if row_id is None:
+        raise RuntimeError("INSERT did not produce a row id")
+    return row_id
+
+
 def utcnow() -> datetime:
     """Current UTC time as a naive datetime, the form every stored timestamp uses.
 
@@ -184,7 +197,7 @@ def save_follower_snapshot(scan_id: int, users: list[dict],
             "INSERT INTO follower_snapshots (scan_id, taken_at, follower_count) VALUES (?,?,?)",
             (scan_id, utcnow().isoformat(), len(users))
         )
-        snapshot_id = cur.lastrowid
+        snapshot_id = _inserted_id(cur)
         conn.executemany(
             "INSERT INTO followers"
             " (snapshot_id, user_pk, username, full_name, profile_pic_url, assumed)"
@@ -203,7 +216,7 @@ def save_following_snapshot(scan_id: int, users: list[dict]) -> int:
             "INSERT INTO following_snapshots (scan_id, taken_at, following_count) VALUES (?,?,?)",
             (scan_id, utcnow().isoformat(), len(users))
         )
-        snapshot_id = cur.lastrowid
+        snapshot_id = _inserted_id(cur)
         conn.executemany(
             "INSERT INTO following (snapshot_id, user_pk, username, full_name, profile_pic_url) VALUES (?,?,?,?,?)",
             [(snapshot_id, u["pk"], u["username"], u.get("full_name"), u.get("profile_pic_url")) for u in users]
@@ -273,8 +286,9 @@ def get_snapshot_count() -> int:
 
 # ── Events ────────────────────────────────────────────────────────────────────
 
-def save_event(user_pk: str, username: str, full_name: str, profile_pic_url: str,
-               event_type: str, still_following: bool = False, details: dict = None):
+def save_event(user_pk: str, username: str, full_name: str | None,
+               profile_pic_url: str | None, event_type: str,
+               still_following: bool = False, details: dict | None = None):
     with db() as conn:
         conn.execute("""
             INSERT INTO events
@@ -335,7 +349,7 @@ _WINDOW_START = f"""
 """
 
 
-def get_events(event_type: str = None, limit: int = 200,
+def get_events(event_type: str | None = None, limit: int = 200,
                include_returned: bool = False) -> list[dict]:
     """Events, newest first.
 
@@ -518,7 +532,7 @@ def create_scan() -> int:
             "INSERT INTO scan_history (started_at, status) VALUES (?,?)",
             (utcnow().isoformat(), "running")
         )
-        return cur.lastrowid
+        return _inserted_id(cur)
 
 
 def complete_scan(scan_id: int, new_followers: int, lost_followers: int):

@@ -142,8 +142,11 @@ def run_scan() -> dict:
             }
 
         # ── 3. Detect changes ──────────────────────────────────────────────
-        previous_follower_pks = {u.get("pk") or u.get("user_pk") for u in previous_followers}
-        previous_follower_map = {u.get("pk") or u.get("user_pk"): u for u in previous_followers}
+        # Snapshot rows carry user_pk (TEXT NOT NULL); freshly fetched users
+        # carry pk. Indexing rather than .get() makes a row with neither fail
+        # loudly here instead of becoming a None pk checked against Instagram.
+        previous_follower_map = {u.get("pk") or u["user_pk"]: u for u in previous_followers}
+        previous_follower_pks = set(previous_follower_map)
         current_follower_map = {u["pk"]: u for u in current_followers}
 
         lost_pks = previous_follower_pks - current_follower_pks

@@ -71,6 +71,7 @@ def _expected_ua_part():
 def test_new_client_moves_old_session_to_configured_build(old_session):
     cl = svc._new_client()
 
+    assert cl.user_agent is not None
     assert cl.user_agent.startswith(_expected_ua_part())
     assert cl.user_agent.endswith(f"{config.IG_DEVICE['version_code']})")
     assert cl.base_headers["User-Agent"] == cl.user_agent
@@ -101,8 +102,10 @@ def test_load_session_uses_configured_build(old_session, monkeypatch):
     monkeypatch.setattr(svc.HardenedClient, "get_timeline_feed", lambda self, *a, **k: {})
 
     assert svc.load_session() is True
-    assert svc._client.user_agent.startswith(_expected_ua_part())
-    assert int(svc._client.user_id) == 42
+    client = svc._client
+    assert client is not None and client.user_agent is not None
+    assert client.user_agent.startswith(_expected_ua_part())
+    assert int(client.user_id) == 42
 
 
 @pytest.mark.parametrize(

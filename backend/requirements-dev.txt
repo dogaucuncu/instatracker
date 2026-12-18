@@ -14,3 +14,9 @@
 # Runs backend/tests. .claude/verify.sh calls it after every change, so the
 # Stop hook can only pass when the suite does.
 pytest==9.1.1
+
+# Type checker, run by .claude/verify.sh after the tests (config:
+# backend/pyrightconfig.json). The wheel bundles pyright itself, and the
+# [nodejs] extra installs Node as a wheel too, so nothing is downloaded from npm
+# or nodejs.org when it runs; a Node already on PATH is used first if present.
+pyright[nodejs]==1.1.414

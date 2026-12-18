@@ -28,11 +28,7 @@ import certifi
 from instagrapi import Client
 from instagrapi.exceptions import ClientError
 from requests.adapters import HTTPAdapter
-
-try:  # urllib3 ships with requests; keep the vendored path as a fallback
-    from urllib3.util.retry import Retry
-except ImportError:  # pragma: no cover
-    from requests.packages.urllib3.util.retry import Retry
+from urllib3.util.retry import Retry
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +121,7 @@ class _TrustStoreAdapter(HTTPAdapter):
 class HardenedClient(Client):
     """instagrapi Client with the bot-shaped defaults removed."""
 
-    def __init__(self, settings: dict = None, *args, **kwargs):
+    def __init__(self, settings: dict | None = None, *args, **kwargs):
         # These must exist before super().__init__() runs: it calls init(),
         # which builds base_headers, which reads them.
         self._pigeon_session_id = ""
@@ -163,18 +159,15 @@ class HardenedClient(Client):
         self.session_retry_backoff_factor = RETRY_BACKOFF_FACTOR
         self.session_retry_statuses = list(RETRY_STATUSES)
 
-        kwargs = dict(
+        retry = Retry(
             total=RETRY_TOTAL,
             connect=RETRY_TOTAL,
             read=RETRY_TOTAL,
             status_forcelist=RETRY_STATUSES,
             backoff_factor=RETRY_BACKOFF_FACTOR,
             respect_retry_after_header=True,
+            allowed_methods=["GET", "POST"],
         )
-        try:
-            retry = Retry(allowed_methods=["GET", "POST"], **kwargs)
-        except TypeError:  # urllib3 < 1.26
-            retry = Retry(method_whitelist=["GET", "POST"], **kwargs)
 
         # graphql only exists on instagrapi 3.x; it must be hardened too, or a
         # single call through it would bypass the trust store.

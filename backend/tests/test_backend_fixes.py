@@ -391,3 +391,31 @@ def test_readers_see_the_previous_state_until_commit(data_dir):
         reader.join(5)
     assert seen["n"] == 0
     assert len(db.get_scan_history(10)) == 1
+
+
+# ── Renamed people show under their current name ─────────────────────────────
+
+def test_scan_updates_names_on_past_events(big_account, monkeypatch):
+    big_account["followers"] = [str(i) for i in range(199)]   # #199 leaves
+    tracker.run_scan()
+    assert _events()[0]["username"] == "kisi199"
+
+    renamed = {"pk": "199", "username": "yeni_ad", "full_name": "Yeni Ad", "profile_pic_url": None}
+    monkeypatch.setattr(ig, "get_following", lambda: [_user("x"), renamed])   # still followed by us
+    tracker.run_scan()
+
+    event = _events()[0]
+    assert (event["username"], event["full_name"]) == ("yeni_ad", "Yeni Ad")
+    assert db.find_people_by_username("yeni_ad")[0]["user_pk"] == "199"
+
+
+def test_username_lookup_rejects_path_characters(monkeypatch):
+    class Client:
+        delay_range = [1.0, 2.0]
+
+        def navigate(self, module):
+            raise AssertionError("a malformed name reached Instagram")
+
+    monkeypatch.setattr(ig, "_client", Client())
+    with pytest.raises(ValueError):
+        ig.find_user_by_username("../../x")

@@ -361,29 +361,69 @@ def _print_event_table(events: list, title: str, event_type: str):
 
 # ── Actions ──────────────────────────────────────────────────────────────────
 
+def _ask_instagram_who(username: str) -> Optional[dict]:
+    """Look the name up on Instagram (one request), holding the client."""
+    try:
+        with ig.exclusive("kullanıcı arama"):
+            _require_live_login()
+            with console.status(f"[bold green]@{escape(username)} Instagram'da aranıyor..."):
+                return ig.find_user_by_username(username)
+    except ig.Busy as e:
+        _fail(str(e))
+    except Exception as e:
+        _fail(f"Instagram'da arama yapılamadı: {e}")
+
+
+def _resolve_person(username: str) -> dict:
+    """The one person `username` means, from the records or, if need be, Instagram.
+
+    Records first: a single match is that person, whatever they are called now,
+    because the pk on the record never changes. Instagram is asked only when
+    the records know nobody by that name (renamed since the last scan) or more
+    than one person (a name passed from one account to another): its answer
+    names who holds the username today.
+    """
+    people = db.find_people_by_username(username)
+    if len(people) == 1:
+        return people[0]
+
+    found = _ask_instagram_who(username)
+    if found is None:
+        _fail(f"@{username} kayıtlarda da Instagram'da da bulunamadı.")
+    # The records may know them under their old name.
+    record = next(iter(db.find_people_by_pk(found["pk"])), None)
+    person = {
+        "user_pk": found["pk"],
+        "username": found["username"],
+        "full_name": found["full_name"],
+        "followed": bool(record and record["followed"]),
+        "recorded": record is not None,
+    }
+    if record and record["username"].lower() != found["username"].lower():
+        console.print(f"[dim]Kayıtlarda @{escape(record['username'])} adıyla geçiyor; "
+                      f"adını değiştirmiş.[/]")
+    if len(people) > 1:
+        console.print(f"[dim]@{escape(username)} adı kayıtlarda {len(people)} farklı kişide geçiyor; "
+                      f"Instagram'a göre şu an bu kişinin.[/]")
+    return person
+
+
 @cli.command()
 @click.argument("username")
 def unfollow(username: str):
     """Belirli bir kullanıcıyı takipten çık.\n\nÖrnek: python cli.py unfollow kullanici_adi"""
     _require_saved_login()
     username = username.strip().lstrip("@")
+    if not ig.is_valid_username(username):
+        _fail(f"Geçersiz kullanıcı adı: @{username} (yalnızca harf, rakam, nokta ve alt çizgi).")
 
-    people = db.find_people_by_username(username)
-    if not people:
-        _fail(f"@{username} kayıtlarda bulunamadı (son taramadaki takip ettiklerin ve olaylar arandı). "
-              f"Kullanıcı adını yakın zamanda değiştirdiyse, bir sonraki taramadan sonra yeni adıyla bulunur.")
-    if len(people) > 1:
-        console.print(f"[yellow]@{escape(username)} adıyla kayıtlı birden çok kişi var "
-                      f"(kullanıcı adları el değiştirebilir):[/]")
-        for p in people:
-            console.print(f"  • {escape(p.get('full_name') or '—')} (id {p['user_pk']})")
-        _fail("Hangisi olduğu belirsiz; takipten çıkmayı web arayüzünde, listedeki kişinin satırından yapın.")
-
-    person = people[0]
+    person = _resolve_person(username)
     who = f"@{escape(person['username'])}"
     if person.get("full_name"):
         who += f" ({escape(person['full_name'])})"
-    if not person["followed"]:
+    if person.get("recorded") is False:
+        console.print("[yellow]Bu kişi kayıtlarında hiç geçmiyor; doğru kişi olduğundan emin ol.[/]")
+    elif not person["followed"]:
         console.print("[dim]Not: son taramada takip ettiklerin arasında değildi.[/]")
     if not Confirm.ask(f"[yellow]{who}[/] kullanıcısını takipten çıkmak istediğinizden emin misiniz?"):
         console.print("[dim]İptal edildi.[/]")

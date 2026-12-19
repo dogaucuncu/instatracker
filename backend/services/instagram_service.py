@@ -1,3 +1,4 @@
+import re
 import sys
 import time
 import random
@@ -1136,6 +1137,39 @@ def confirms_unfollow(user_pk: str, username: str) -> Optional[bool]:
         logger.warning("Friendship check for @%s carried no usable followed_by", username)
         return None
     return not followed_by
+
+
+# Instagram usernames: letters, digits, "." and "_", at most 30 characters.
+# Checked before a name goes into a request path.
+_USERNAME = re.compile(r"[A-Za-z0-9._]{1,30}")
+
+
+def is_valid_username(username: str) -> bool:
+    return bool(_USERNAME.fullmatch(username))
+
+
+@_with_delays(MIN_DELAY, MAX_DELAY)
+def find_user_by_username(username: str) -> Optional[dict]:
+    """Who holds this username on Instagram right now, or None if nobody.
+
+    One profile lookup, the same kind of request as opening a profile from
+    search in the app, so it takes the long per-person pacing. For a name the
+    local records do not know (the person renamed since the last scan) or know
+    more than once (a name can pass from one account to another): the pk it
+    returns is the identity that never changes.
+    """
+    if not _client:
+        raise RuntimeError("Not logged in")
+    if not is_valid_username(username):
+        raise ValueError(f"Geçersiz kullanıcı adı: {username!r}")
+    _client.navigate("profile")
+    try:
+        user = _client.user_info_by_username_v1(username)
+    except UserNotFound:
+        return None
+    except (*FATAL_SCAN_ERRORS, SentryBlock):
+        raise
+    return {"pk": str(user.pk), "username": user.username, "full_name": user.full_name or ""}
 
 
 @_with_delays(MIN_DELAY, MAX_DELAY)

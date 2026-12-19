@@ -397,6 +397,38 @@ def get_latest_following_snapshot_users() -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def sync_usernames() -> int:
+    """Bring the names on events up to date with the latest lists.
+
+    An event keeps the username and full name the person had when it was
+    recorded; people rename themselves. Whoever appears in the newest follower
+    or following list (matched by user_pk, which never changes) gets the name
+    shown there, so the lists and `cli.py unfollow <name>` use current names.
+    Returns the number of events changed.
+    """
+    with db() as conn:
+        current = """
+            SELECT user_pk, username, full_name FROM following
+             WHERE snapshot_id = (SELECT MAX(id) FROM following_snapshots)
+            UNION ALL
+            SELECT user_pk, username, full_name FROM followers
+             WHERE snapshot_id = (SELECT MAX(id) FROM follower_snapshots)
+               AND assumed = 0
+        """
+        cur = conn.execute(f"""
+            WITH latest AS ({current})
+            UPDATE events
+               SET username = (SELECT l.username FROM latest l WHERE l.user_pk = events.user_pk LIMIT 1),
+                   full_name = (SELECT l.full_name FROM latest l WHERE l.user_pk = events.user_pk LIMIT 1)
+             WHERE EXISTS (
+                SELECT 1 FROM latest l
+                 WHERE l.user_pk = events.user_pk
+                   AND (l.username IS NOT events.username OR l.full_name IS NOT events.full_name)
+             )
+        """)
+        return cur.rowcount
+
+
 def find_people_by_username(username: str) -> list[dict]:
     """Everyone recorded under this username, most likely match first.
 
@@ -424,6 +456,25 @@ def find_people_by_username(username: str) -> list[dict]:
         ):
             found.setdefault(r["user_pk"], {**dict(r), "followed": False})
     return list(found.values())
+
+
+def find_people_by_pk(user_pk: str) -> list[dict]:
+    """The records of one person (same shape as find_people_by_username)."""
+    with db() as conn:
+        snap = conn.execute("SELECT id FROM following_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+        if snap:
+            row = conn.execute(
+                "SELECT user_pk, username, full_name FROM following WHERE snapshot_id=? AND user_pk=?",
+                (snap["id"], user_pk),
+            ).fetchone()
+            if row:
+                return [{**dict(row), "followed": True, "detected_at": None}]
+        row = conn.execute(
+            "SELECT user_pk, username, full_name, detected_at FROM events "
+            "WHERE user_pk=? ORDER BY detected_at DESC LIMIT 1",
+            (user_pk,),
+        ).fetchone()
+        return [{**dict(row), "followed": False}] if row else []
 
 
 def get_snapshot_count() -> int:

@@ -301,6 +301,12 @@ def _run_scan() -> dict:
             if returned:
                 logger.info("[Scan %d] Closed %d departure event(s): back in the list", scan_id, returned)
 
+            # People rename themselves: show every recorded person under the
+            # name they have now, wherever the new lists show them.
+            renamed = db.sync_usernames()
+            if renamed:
+                logger.info("[Scan %d] Updated names on %d event(s)", scan_id, renamed)
+
             for user, event_type, status in departures:
                 pk = user.get("pk") or user.get("user_pk")
                 still_following = pk in current_following_pks

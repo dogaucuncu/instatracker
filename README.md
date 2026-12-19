@@ -153,6 +153,7 @@ python cli.py logout
 - Listeleme komutları (`unfollowers`, `stats`, `status` …) yalnızca kayıtlı verileri gösterir; Instagram'a istek atmaz, internet olmadan da çalışır.
 - Tarihler bilgisayarın saat diliminde, "iki tarama arası" aralık olarak gösterilir (Instagram takipten çıkma anını kaydetmez).
 - Girişte Instagram telefondan onay isterse CLI bekler; onayladıktan sonra "evet" demen yeterli. Geçerli bir oturum varsa yeniden şifre sorulmaz.
+- `unfollow`, adını değiştirmiş birini de bulur: kayıtlarda o ad yoksa ya da birden çok kişide geçiyorsa Instagram'a tek bir istekle kimde olduğunu sorar. Taramalar da kayıtlardaki adları güncel listelere göre yeniler.
 - Web arayüzünde tarama sürerken CLI'den tarama, takipten çıkma, giriş ve çıkış yapılamaz (ve tersi).
 - Hata ayrıntıları terminale değil `data/cli.log` dosyasına yazılır. Bir komut başarısız olursa çıkış kodu 1, Ctrl+C ile durdurulursa 130 olur.
 

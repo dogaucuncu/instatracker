@@ -238,11 +238,66 @@ def test_cli_unfollow_refuses_while_busy(signed_in, monkeypatch):
 
 # ── 8. unfollow: find the person first, then ask ─────────────────────────────
 
-def test_unfollow_unknown_name_asks_nothing(signed_in):
+def _instagram_says(monkeypatch, answer):
+    """Stub the one username lookup; returns the list of names asked about."""
+    asked = []
+    monkeypatch.setattr(ig, "load_session", lambda: True)
+    monkeypatch.setattr(ig, "find_user_by_username", lambda name: asked.append(name) or answer)
+    return asked
+
+
+def test_unfollow_unknown_name_asks_nothing(signed_in, monkeypatch):
+    asked = _instagram_says(monkeypatch, None)
     res = run("unfollow", "olmayan")
     assert res.exit_code == 1
+    assert asked == ["olmayan"]
     assert "emin misiniz" not in res.output
     assert "bulunamadı" in res.output
+
+
+def test_unfollow_finds_someone_renamed_since_the_last_scan(signed_in, monkeypatch):
+    """Regression: a person recorded as @eski_ad who is @yeni_ad today could
+    not be found by their current name until the next scan."""
+    db.save_event("12", "eski_ad", "Selin", None, "unfollowed")
+    asked = _instagram_says(monkeypatch, {"pk": "12", "username": "yeni_ad", "full_name": "Selin"})
+    sent = []
+    monkeypatch.setattr(ig, "unfollow_user", lambda pk: sent.append(pk) or True)
+
+    res = run("unfollow", "yeni_ad", input="y\n")
+
+    assert res.exit_code == 0, res.output
+    assert asked == ["yeni_ad"]
+    assert "eski_ad" in res.output                     # "recorded as @eski_ad"
+    assert sent == ["12"]
+
+
+def test_unfollow_known_name_needs_no_lookup(signed_in, monkeypatch):
+    db.save_event("13", "tek", "Tek Kişi", None, "unfollowed")
+    asked = _instagram_says(monkeypatch, None)
+    monkeypatch.setattr(ig, "unfollow_user", lambda pk: True)
+
+    res = run("unfollow", "tek", input="y\n")
+
+    assert res.exit_code == 0, res.output
+    assert asked == []
+
+
+def test_unfollow_stranger_is_flagged(signed_in, monkeypatch):
+    _instagram_says(monkeypatch, {"pk": "77", "username": "yabanci", "full_name": "Yabancı"})
+    sent = []
+    monkeypatch.setattr(ig, "unfollow_user", lambda pk: sent.append(pk) or True)
+
+    res = run("unfollow", "yabanci", input="n\n")
+
+    assert "kayıtlarında hiç geçmiyor" in res.output
+    assert sent == []                                   # answered no
+
+
+def test_unfollow_rejects_a_malformed_name_without_asking(signed_in, monkeypatch):
+    asked = _instagram_says(monkeypatch, None)
+    res = run("unfollow", "../../accounts/x")
+    assert res.exit_code == 1
+    assert asked == []
 
 
 def test_unfollow_names_the_person_and_uses_following_list(signed_in, monkeypatch):
@@ -261,12 +316,19 @@ def test_unfollow_names_the_person_and_uses_following_list(signed_in, monkeypatc
     assert sent == ["9"]
 
 
-def test_unfollow_refuses_an_ambiguous_name(signed_in):
+def test_ambiguous_name_is_settled_by_instagram(signed_in, monkeypatch):
+    """A username can pass from one account to another: Instagram says who has it now."""
     db.save_event("10", "ortak", "Eski Sahibi", None, "unfollowed")
     db.save_event("11", "ortak", "Yeni Sahibi", None, "new_follower")
-    res = run("unfollow", "ortak")
-    assert res.exit_code == 1
-    assert "Eski Sahibi" in res.output and "Yeni Sahibi" in res.output
+    _instagram_says(monkeypatch, {"pk": "11", "username": "ortak", "full_name": "Yeni Sahibi"})
+    sent = []
+    monkeypatch.setattr(ig, "unfollow_user", lambda pk: sent.append(pk) or True)
+
+    res = run("unfollow", "ortak", input="y\n")
+
+    assert res.exit_code == 0, res.output
+    assert "Yeni Sahibi" in res.output
+    assert sent == ["11"]
 
 
 # ── 10. Sign-out ends the session at Instagram ───────────────────────────────

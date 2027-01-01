@@ -921,6 +921,11 @@ a:hover {
   color: var(--ink-3);
 }
 
+.more {
+  margin-top: var(--s4);
+  text-align: center;
+}
+
 /* ── Empty states: an instruction, not a mood ────────────────────────────── */
 .empty {
   max-width: var(--measure);

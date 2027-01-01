@@ -1,8 +1,8 @@
 """Request-origin guards and security headers in main.py.
 
 Run with:  bash .claude/verify.sh  (from the repository root)
-Every request here is answered before any route touches the database or
-Instagram: refused outright, or turned away by the not-logged-in check.
+No request here gets as far as Instagram: most are refused outright or turned
+away by the not-logged-in check.
 """
 import sys
 from pathlib import Path
@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import database as db  # noqa: E402
 import main  # noqa: E402
 from services import instagram_service as svc  # noqa: E402
 
@@ -54,6 +55,7 @@ def test_post_without_origin_reaches_the_route(client):
 def test_cross_site_get_is_not_blocked_by_origin_guard(client):
     # Reads stay readable to the page itself; CORS keeps other sites from
     # seeing the response.
+    db.init_db()
     res = client.get("/api/scan/status", headers={"Origin": "https://kotu-site.example"})
     assert res.status_code == 200
 

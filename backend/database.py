@@ -3,7 +3,7 @@ import threading
 import sqlite3
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -229,7 +229,7 @@ def init_db():
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 started_at      TEXT NOT NULL,
                 completed_at    TEXT,
-                status          TEXT NOT NULL DEFAULT 'running',  -- running | completed | failed
+                status          TEXT NOT NULL DEFAULT 'running',  -- running | completed | failed | offline
                 new_followers   INTEGER DEFAULT 0,
                 lost_followers  INTEGER DEFAULT 0,
                 error_message   TEXT
@@ -269,8 +269,6 @@ def init_db():
             conn.execute("ALTER TABLE events ADD COLUMN window_start TEXT")
             conn.execute(f"UPDATE events SET window_start = ({_WINDOW_START})")
             logger.info("events tablosuna window_start sütunu eklendi")
-
-    close_interrupted_scans(config.STALE_SCAN_HOURS)
 
 
 # ── Account ──────────────────────────────────────────────────────────────────
@@ -549,26 +547,26 @@ _WINDOW_START = f"""
 
 
 def get_events(event_type: str | None = None, limit: int = 200,
-               include_returned: bool = False) -> list[dict]:
-    """Events, newest first.
+               include_returned: bool = False, before: int | None = None) -> list[dict]:
+    """Events, newest first; limit=-1 returns all of them, before=<id> older ones.
 
     Departures the person has since reversed are left out by default: the lists
     are read as the current state, so a returned follower listed under
     "unfollowed" is simply wrong. Pass include_returned=True for the full
     history.
     """
-    closed = "" if include_returned else " AND returned_at IS NULL"
     with db() as conn:
-        if event_type:
-            rows = conn.execute(
-                f"SELECT * FROM events WHERE event_type=?{closed} ORDER BY detected_at DESC LIMIT ?",
-                (event_type, limit)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT * FROM events WHERE 1=1{closed} ORDER BY detected_at DESC LIMIT ?",
-                (limit,)
-            ).fetchall()
+        rows = conn.execute(
+            """
+            SELECT * FROM events
+             WHERE (:type IS NULL OR event_type = :type)
+               AND (:include_returned OR returned_at IS NULL)
+               AND (:before IS NULL OR id < :before)
+             ORDER BY id DESC
+             LIMIT :limit
+            """,
+            {"type": event_type, "include_returned": include_returned, "before": before, "limit": limit},
+        ).fetchall()
         result = []
         for r in rows:
             d = dict(r)
@@ -610,33 +608,19 @@ def prune_snapshots(keep: int) -> int:
     return deleted
 
 
-def close_interrupted_scans(older_than_hours: float) -> int:
+def close_interrupted_scans() -> int:
     """Mark scans left on 'running' by a killed process as failed.
 
-    Only rows older than the threshold: a younger one may belong to a scan
-    another process (the CLI, or the server while the CLI starts) is really
-    running. completed_at stays empty, so the rate guard still measures from
-    when that scan began.
+    Call it only while holding the Instagram lock (ig.exclusive), which a scan
+    holds from start to end: then no scan is really running. completed_at stays
+    empty, so the rate guard still measures from when that scan began.
     """
-    cutoff = (utcnow() - timedelta(hours=older_than_hours)).isoformat()
     with db() as conn:
         cur = conn.execute(
-            "UPDATE scan_history SET status='failed', error_message=? "
-            "WHERE status='running' AND started_at < ?",
-            ("Tarama yarıda kaldı: sunucu tarama sırasında kapandı.", cutoff),
+            "UPDATE scan_history SET status='failed', error_message=? WHERE status='running'",
+            ("Tarama yarıda kaldı: uygulama tarama sırasında kapandı.",),
         )
         return cur.rowcount
-
-
-def event_exists_today(user_pk: str, event_type: str) -> bool:
-    """Check if this event type was already recorded for user today."""
-    today = utcnow().date().isoformat()
-    with db() as conn:
-        row = conn.execute(
-            "SELECT id FROM events WHERE user_pk=? AND event_type=? AND detected_at LIKE ?",
-            (user_pk, event_type, f"{today}%")
-        ).fetchone()
-        return row is not None
 
 
 def update_event_still_following(user_pk: str, still_following: bool):
@@ -648,8 +632,11 @@ def update_event_still_following(user_pk: str, still_following: bool):
         )
 
 
-def sync_still_following(following_pks: set[str]) -> int:
+def sync_still_following(following_pks: set[str], complete: bool = True) -> int:
     """Re-derive still_following for *every* event from the current following list.
+
+    complete=False says that the list is known to be missing people: flags are
+    then only set, never cleared.
 
     The scan can only refresh people it sees change in that one run, so anyone
     who dropped out of the follower list in an earlier scan kept whatever flag
@@ -667,18 +654,14 @@ def sync_still_following(following_pks: set[str]) -> int:
             "INSERT OR IGNORE INTO _current_following (user_pk) VALUES (?)",
             [(pk,) for pk in following_pks],
         )
-        cur = conn.execute("""
-            UPDATE events
-               SET still_following = CASE
-                     WHEN user_pk IN (SELECT user_pk FROM _current_following) THEN 1
-                     ELSE 0
-                   END
-             WHERE still_following <> CASE
-                     WHEN user_pk IN (SELECT user_pk FROM _current_following) THEN 1
-                     ELSE 0
-                   END
-        """)
-        changed = cur.rowcount
+        in_list = "user_pk IN (SELECT user_pk FROM _current_following)"
+        changed = conn.execute(
+            f"UPDATE events SET still_following = 1 WHERE still_following = 0 AND {in_list}"
+        ).rowcount
+        if complete:
+            changed += conn.execute(
+                f"UPDATE events SET still_following = 0 WHERE still_following = 1 AND NOT {in_list}"
+            ).rowcount
         conn.execute("DROP TABLE _current_following")
         return changed
 
@@ -790,18 +773,21 @@ def complete_scan(scan_id: int, new_followers: int, lost_followers: int):
         )
 
 
-def fail_scan(scan_id: int, error: str):
+def fail_scan(scan_id: int, error: str, status: str = "failed"):
+    """Record how a scan ended; status 'offline' means it never reached Instagram."""
     with db() as conn:
         conn.execute(
-            "UPDATE scan_history SET status='failed', completed_at=?, error_message=? WHERE id=?",
-            (utcnow().isoformat(), error, scan_id)
+            "UPDATE scan_history SET status=?, completed_at=?, error_message=? WHERE id=?",
+            (status, utcnow().isoformat(), error, scan_id)
         )
 
 
-def get_scan_history(limit: int = 20) -> list[dict]:
+def get_scan_history(limit: int = 20, before: int | None = None) -> list[dict]:
+    """Scans, newest first; before=<id> returns older ones."""
     with db() as conn:
         rows = conn.execute(
-            "SELECT * FROM scan_history ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM scan_history WHERE (:before IS NULL OR id < :before) ORDER BY id DESC LIMIT :limit",
+            {"before": before, "limit": limit},
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -809,9 +795,10 @@ def get_scan_history(limit: int = 20) -> list[dict]:
 def get_last_scan_time() -> str | None:
     """ISO timestamp of the last request this app made to Instagram.
 
-    Every scan counts, whatever its status. A failed one still enumerated part
-    of the follower list, and a row left on 'running' means the process was
-    killed mid-scan — the moment when retrying immediately is most dangerous.
+    Every scan that reached Instagram counts, whatever its status. A failed one
+    still enumerated part of the follower list, and a row left on 'running' means
+    the process was killed mid-scan — the moment when retrying immediately is most
+    dangerous.
 
     Prefers completed_at: scans take several minutes under the current pacing,
     so measuring the cooldown from started_at would let the next one begin long
@@ -820,7 +807,7 @@ def get_last_scan_time() -> str | None:
     with db() as conn:
         row = conn.execute(
             "SELECT COALESCE(completed_at, started_at) AS last_at "
-            "FROM scan_history ORDER BY id DESC LIMIT 1"
+            "FROM scan_history WHERE status <> 'offline' ORDER BY id DESC LIMIT 1"
         ).fetchone()
         return row["last_at"] if row else None
 

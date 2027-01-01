@@ -7,7 +7,6 @@ import json
 import sys
 import tempfile
 import threading
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -50,12 +49,14 @@ def big_account(data_dir, monkeypatch):
         state["checked"].append(pk)
         return True
 
-    def profile_count():
+    def profile_counts():
         state["profile_fetches"] = state.get("profile_fetches", 0) + 1
-        return state["profile_count"]
+        if state["profile_count"] is None:
+            return {}
+        return {"followers": state["profile_count"], "following": 1}
 
     monkeypatch.setattr(ig, "confirms_unfollow", confirms)
-    monkeypatch.setattr(ig, "get_own_follower_count", profile_count)
+    monkeypatch.setattr(ig, "get_own_counts", profile_counts)
     monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
     monkeypatch.setattr(tracker, "INTER_FETCH_MIN_DELAY", 0.0)
     monkeypatch.setattr(tracker, "INTER_FETCH_MAX_DELAY", 0.0)
@@ -192,6 +193,8 @@ def test_exclusive_refuses_a_second_operation():
 @pytest.fixture
 def web(monkeypatch, data_dir):
     import main
+    from routes import tracker as scan_routes
+    monkeypatch.setattr(scan_routes, "_scan_state", {"running": False, "outcome": None, "ended_at": ""})
     monkeypatch.setattr(ig, "is_logged_in", lambda: True)
     sent = []
     monkeypatch.setattr(ig, "unfollow_user", lambda pk: sent.append(pk) or True)
@@ -298,21 +301,90 @@ def test_expired_session_during_scan_signs_out(big_account, monkeypatch):
     assert db.get_scan_history(1)[0]["status"] == "failed"
 
 
-# ── 6. A scan killed with the server does not stay "running" ─────────────────
+# ── 6. A scan killed with its process does not stay "running" ────────────────
 
-def test_interrupted_scan_is_closed_on_start(data_dir):
-    old = db.create_scan()
-    recent = db.create_scan()
-    stale = (db.utcnow() - timedelta(hours=config.STALE_SCAN_HOURS + 1)).isoformat()
-    with db.db() as conn:
-        conn.execute("UPDATE scan_history SET started_at=? WHERE id=?", (stale, old))
+def test_interrupted_scan_is_closed_when_the_history_is_opened(web):
+    """Regression: only a scan started three hours ago was closed, so one cut off
+    by closing the window was still shown as running after a restart."""
+    client, _ = web
+    db.create_scan()                               # its process was killed
 
-    db.init_db()
+    with ig.exclusive("tarama"):                   # a scan really is running
+        assert client.get("/api/scan/history").json()[0]["status"] == "running"
 
-    status = {s["id"]: s for s in db.get_scan_history(10)}
-    assert status[old]["status"] == "failed"
-    assert "yarıda kaldı" in status[old]["error_message"]
-    assert status[recent]["status"] == "running"   # may be a live scan elsewhere
+    last = client.get("/api/scan/history").json()[0]
+    assert last["status"] == "failed"
+    assert "yarıda kaldı" in last["error_message"]
+
+
+def test_next_scan_closes_an_interrupted_one(big_account):
+    killed = db.create_scan()
+    tracker.run_scan()
+    assert {s["id"]: s["status"] for s in db.get_scan_history(10)}[killed] == "failed"
+
+
+# ── The page follows a scan started from the command line ────────────────────
+
+def test_status_follows_a_scan_in_the_cli(web, monkeypatch):
+    """Regression: the page knew only its own scans. With one running in the CLI
+    it answered with its own previous result, as if that were news."""
+    client, _ = web
+    monkeypatch.setattr(tracker, "run_scan", lambda: {"message": "sayfanın kendi taraması"})
+    monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
+    assert client.post("/api/scan/start").status_code == 200
+    own = {"status": "completed", "result": {"message": "sayfanın kendi taraması"}}
+    assert client.get("/api/scan/status").json() == own
+
+    with ig.exclusive("tarama"):                   # the CLI scans
+        scan_id = db.create_scan()
+        assert client.get("/api/scan/status").json()["status"] == "running"
+        assert client.post("/api/scan/start").status_code == 409
+        db.complete_scan(scan_id, new_followers=2, lost_followers=1)
+    assert client.get("/api/scan/status").json() == {
+        "status": "completed",
+        "result": {"message": "Tarama tamamlandı. 1 kişi takibi bıraktı, 2 yeni takipçi var."},
+    }
+
+    with ig.exclusive("tarama"):
+        db.fail_scan(db.create_scan(), "Instagram'a ulaşılamadı.")
+    assert client.get("/api/scan/status").json() == {"status": "error", "message": "Instagram'a ulaşılamadı."}
+
+
+def test_status_reports_why_a_scan_could_not_start(web, monkeypatch):
+    client, _ = web
+    db.complete_scan(db.create_scan(), 0, 0)
+
+    def too_soon():
+        raise tracker.ScanTooSoon("Yaklaşık 5 dakika sonra tekrar deneyin.")
+
+    monkeypatch.setattr(tracker, "run_scan", too_soon)
+    monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
+    client.post("/api/scan/start")
+    assert client.get("/api/scan/status").json() == {
+        "status": "error", "message": "Yaklaşık 5 dakika sonra tekrar deneyin."}
+
+
+# ── Long lists are paged, not cut ────────────────────────────────────────────
+
+def test_lists_can_be_read_to_the_end(web):
+    """Regression: the page showed 200 of 230 people, and 20 of 25 scans, and
+    nothing could be done to see the rest."""
+    client, _ = web
+    with db.transaction():
+        for i in range(230):
+            db.save_event(str(i), f"kisi{i}", "", None, "unfollowed")
+        for _ in range(25):
+            db.complete_scan(db.create_scan(), 0, 0)
+
+    first = client.get("/api/events/unfollowers?limit=200").json()
+    db.save_event("999", "yeni", "", None, "unfollowed")      # found while the page is open
+    rest = client.get(f"/api/events/unfollowers?limit=200&before={first[-1]['id']}").json()
+    assert (len(first), len(rest)) == (200, 30)
+    assert [int(e["user_pk"]) for e in first + rest] == list(range(229, -1, -1))   # newest first
+
+    scans = client.get("/api/scan/history?limit=20").json()
+    scans += client.get(f"/api/scan/history?limit=20&before={scans[-1]['id']}").json()
+    assert [s["id"] for s in scans] == list(range(25, 0, -1))
 
 
 # ── 7. Old snapshots are pruned, event windows survive ───────────────────────

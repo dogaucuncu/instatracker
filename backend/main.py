@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -49,6 +50,18 @@ app = FastAPI(
     openapi_url=None,
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def explain_invalid_input(request: Request, exc: RequestValidationError):
+    """Answer with the validators' own sentences (models.py).
+
+    FastAPI's default is a list for programmers, and it puts an English "Value
+    error," before each of them.
+    """
+    reasons = [str(e["ctx"]["error"]) for e in exc.errors() if e["type"] == "value_error"]
+    return JSONResponse(status_code=422, content={"detail": " ".join(reasons) or "Geçersiz istek."})
+
 
 # ── Request origin ────────────────────────────────────────────────────────────
 # The only page allowed to drive this API is the one it serves itself.
@@ -111,6 +124,9 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Content-Security-Policy"] = _CSP
     # Only send referrer for same-origin requests
     response.headers["Referrer-Policy"] = "same-origin"
+    # Ask before reusing a stored copy. Left to itself, a browser can keep showing
+    # the previous version of the page for days after an update.
+    response.headers["Cache-Control"] = "no-cache"
     return response
 
 # ── Host and CORS ────────────────────────────────────────────────────────────

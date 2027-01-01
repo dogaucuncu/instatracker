@@ -25,19 +25,24 @@ def _holding(what: str):
 
 @router.get("/status")
 def auth_status():
-    """Check if user is currently logged in."""
+    """Is an account signed in? After a restart, its saved login is taken up again."""
     account = db.get_account()
     if account and ig.is_logged_in():
         return {
             "logged_in": True,
             "account": account,
         }
-    # Try loading session from disk
-    if ig.load_session():
-        try:
-            return {"logged_in": True, "account": ig.save_signed_in_account()}
-        except Exception:
-            pass
+    try:
+        with ig.exclusive("oturum denetimi"):
+            if ig.load_session():
+                return {"logged_in": True, "account": ig.save_signed_in_account()}
+    except ig.Busy:
+        # A scan in the CLI is using this login: no request of ours in between.
+        if ig.load_session(check=False):
+            return {"logged_in": True, "account": ig.known_account()}
+    except ig.InstagramError as e:
+        # That says nothing about the login, and the records are on this computer.
+        return {"logged_in": True, "account": ig.known_account(), "notice": str(e)}
     return {"logged_in": False, "account": None}
 
 

@@ -4,15 +4,20 @@ import time
 import random
 import logging
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import wraps
 from typing import Optional
 from pathlib import Path
 
 from instagrapi.exceptions import (
+    AccountSuspended,
+    ClientConnectionError,
+    ClientIncompleteReadError,
     ClientNeedsUpgradeError,
+    ClientRequestTimeout,
     SentryBlock,
     LoginRequired,
+    ChallengeError,
     ChallengeRequired,
     TwoFactorRequired,
     UserNotFound,
@@ -24,6 +29,7 @@ from instagrapi.exceptions import (
     PrivateError,
     RateLimitError,
 )
+from requests import RequestException
 
 import config
 import database as db
@@ -50,17 +56,56 @@ from config import (
 
 logger = logging.getLogger(__name__)
 
-# Instagram telling us to stop, or that the session is no longer valid. Never
-# swallow these: continuing past one is how a soft throttle becomes a multi-day
-# restriction.
-FATAL_SCAN_ERRORS = (
+# Instagram telling this account to slow down.
+THROTTLE_ERRORS = (
     PleaseWaitFewMinutes,
     ClientThrottledError,
     RateLimitError,
     FeedbackRequired,
-    ChallengeRequired,
-    LoginRequired,
+    SentryBlock,
 )
+
+# Instagram telling us to stop, or that the session is no longer valid. Never
+# swallow these: continuing past one is how a soft throttle becomes a multi-day
+# restriction.
+FATAL_SCAN_ERRORS = (*THROTTLE_ERRORS, ChallengeRequired, AccountSuspended, LoginRequired)
+
+
+class InstagramError(RuntimeError):
+    """Instagram did not do it, for a reason the user can act on: str() says which."""
+
+
+def describe(error: Exception) -> Optional[str]:
+    """What an error means for the user; None if it is not one of the usual ones."""
+    text = str(error).lower()
+    if isinstance(error, THROTTLE_ERRORS):
+        # Said plainly, instead of letting the user try again at once: that is
+        # what turns a short throttle into a multi-day restriction.
+        return (
+            "Instagram şu an bu hesaptan çok sık işlem yapıldığını düşünüyor ve "
+            "istekleri geçici olarak sınırlıyor. Birkaç saat (gerekirse 24 saat) bu "
+            "uygulamayla hiçbir işlem yapmadan bekleyin; bu sürede telefondan normal "
+            "şekilde Instagram kullanmanız kısıtlamanın daha hızlı kalkmasına yardımcı olur."
+        )
+    if isinstance(error, LoginRequired):
+        return (
+            "Instagram oturumu sona erdi; lütfen yeniden giriş yapın. "
+            "Kayıtlarınız yerinde duruyor."
+        )
+    if isinstance(error, (ClientConnectionError, ClientIncompleteReadError, ClientRequestTimeout, RequestException)):
+        return (
+            "Instagram'a ulaşılamadı. İnternet bağlantınızı kontrol edin; bağlantı "
+            "varsa biraz sonra tekrar deneyin."
+        )
+    # "Expecting value": a web page came back instead of data, as it does when
+    # Instagram wants the account checked.
+    if isinstance(error, (ChallengeError, AccountSuspended)) or "challenge" in text or "expecting value" in text:
+        return (
+            "Instagram güvenlik doğrulaması istiyor. Lütfen telefondan Instagram'a "
+            "girip 'Bendim' diyerek onaylayın ve tekrar deneyin."
+        )
+    return None
+
 
 # Global client instance
 _client: Optional[HardenedClient] = None
@@ -257,6 +302,14 @@ def _is_version_rejection(message: str, error_type: str = "") -> bool:
     return any(hint in text for hint in _VERSION_REJECTED_HINTS)
 
 
+def _write_session_file(settings: dict) -> None:
+    """Write session.json for this user's eyes only: it is a login to the account."""
+    SESSION_FILE.touch(mode=0o600)
+    with suppress(OSError):   # a disk without permissions (exFAT)
+        SESSION_FILE.chmod(0o600)   # a file an older version left readable
+    SESSION_FILE.write_text(json.dumps(settings, indent=4))
+
+
 def _new_client() -> HardenedClient:
     """Create a new instagrapi Client with a persistent, realistic device.
 
@@ -271,11 +324,10 @@ def _new_client() -> HardenedClient:
     # Interactive auth uses the short delays; scan/per-user functions
     # temporarily switch to their own ranges via _with_delays.
     cl.delay_range = [LOGIN_MIN_DELAY, LOGIN_MAX_DELAY]
-    session_path = Path(SESSION_FILE)
 
-    if session_path.exists():
+    if SESSION_FILE.exists():
         try:
-            settings = json.loads(session_path.read_text())
+            settings = json.loads(SESSION_FILE.read_text())
             device = settings.get("device_settings") or {}
             is_legacy_default = device.get("device") in _LEGACY_DEFAULT_DEVICES
             # Only load device fingerprint fields, NOT auth/session tokens.
@@ -287,7 +339,7 @@ def _new_client() -> HardenedClient:
                     # file (auth token, cookies) exactly as it was.
                     settings["device_settings"] = cl.device_settings
                     settings["user_agent"] = cl.user_agent
-                    session_path.write_text(json.dumps(settings, indent=4))
+                    _write_session_file(settings)
                 logger.info("Loaded persisted device (device_id=%s)", cl.android_device_id)
                 return cl
             if is_legacy_default:
@@ -298,8 +350,7 @@ def _new_client() -> HardenedClient:
     # First run (or legacy upgrade): seed the realistic profile and persist it.
     _apply_ig_profile(cl)
     try:
-        session_path.parent.mkdir(parents=True, exist_ok=True)
-        session_path.write_text(json.dumps(cl.get_settings(), indent=4))
+        _write_session_file(cl.get_settings())
         logger.info("Seeded Turkish Android fingerprint (device_id=%s)", cl.android_device_id)
     except Exception as e:
         logger.warning("Failed to save initial device settings: %s", e)
@@ -322,17 +373,8 @@ def _activate(cl: HardenedClient) -> None:
 
 
 def is_logged_in() -> bool:
-    if _client is None:
-        return False
-    # If we have a user_id and authorization, consider logged in
-    # even if account_info() fails due to Checkpoint
-    if _client.user_id and _client.authorization:
-        return True
-    try:
-        account = _client.account_info()
-        return account is not None
-    except Exception:
-        return False
+    """Is a login in use? Whether Instagram still accepts it shows when it is asked."""
+    return _client is not None
 
 
 def _saved_client() -> Optional[HardenedClient]:
@@ -359,7 +401,7 @@ def _saved_client() -> Optional[HardenedClient]:
     return cl
 
 
-def load_session() -> bool:
+def load_session(check: bool = True) -> bool:
     """Reuse a saved session WITHOUT re-entering the password.
 
     Repeated password logins are one of Instagram's strongest bot signals, so
@@ -368,25 +410,38 @@ def load_session() -> bool:
     We never delete the session file here: even when the auth token has expired,
     the persisted device fingerprint must survive so the next password login
     comes from the same, already-known device.
+
+    False means that only a password helps: there is no saved login, or Instagram
+    has ended it. If Instagram could not say (no connection, a throttle, a check
+    to confirm on the phone), the saved login is in use and InstagramError tells
+    what is wrong. check=False uses the saved login without asking.
     """
     try:
         cl = _saved_client()
-        if cl is None:
-            return False
-        # Validate the token without touching username/password. This is a warm
-        # start of the app, not a cold one — the feed is the first screen.
-        cl.reset_navigation()
-        cl.navigate("feed_timeline")
-        cl.get_timeline_feed("warm_start_fetch")
+    except Exception as e:
+        logger.warning("Saved session unreadable: %s", e)
+        return False
+    if cl is None:
+        return False
+    if not check:
         _activate(cl)
-        logger.info("Session reused for user_id=%s (no re-login).", cl.user_id)
         return True
+    # Validate the token without touching username/password. This is a warm
+    # start of the app, not a cold one — the feed is the first screen.
+    cl.reset_navigation()
+    cl.navigate("feed_timeline")
+    try:
+        cl.get_timeline_feed("warm_start_fetch")
     except LoginRequired:
         logger.info("Saved session expired; password login required (device kept).")
         return False
     except Exception as e:
-        logger.warning("Failed to reuse session: %s", e)
-        return False
+        logger.warning("Saved session could not be checked: %s", e)
+        _activate(cl)
+        raise InstagramError(describe(e) or f"Instagram oturumu denetlenemedi: {e}") from e
+    _activate(cl)
+    logger.info("Session reused for user_id=%s (no re-login).", cl.user_id)
+    return True
 
 
 def use_saved_account() -> bool:
@@ -526,7 +581,7 @@ def login(username: str, password: str) -> dict:
             error_type = str(last.get("error_type") or "")
         if _is_version_rejection(str(e), error_type):
             return {"status": "error", "message": f"{VERSION_REJECTED_MESSAGE} Instagram'ın cevabı: {e}"}
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": describe(e) or str(e)}
 
 
 def verify_2fa(code: str) -> dict:
@@ -591,7 +646,10 @@ def verify_2fa(code: str) -> dict:
             getattr(getattr(cl, "last_response", None), "status_code", None),
             {k: last.get(k) for k in keep if k in last} if isinstance(last, dict) else {},
         )
-        return {"status": "error", "message": "Doğrulama kodu hatalı veya süresi dolmuş. Lütfen tekrar deneyin."}
+        return {
+            "status": "error",
+            "message": describe(e) or "Doğrulama kodu hatalı veya süresi dolmuş. Lütfen tekrar deneyin.",
+        }
 
 
 def retry_challenge() -> dict:
@@ -751,7 +809,7 @@ def retry_challenge() -> dict:
         }
     except Exception as e:
         logger.error("Challenge retry error: %s", e)
-        return {"status": "error", "message": str(e)}
+        return {"status": "error", "message": describe(e) or str(e)}
 
 
 def logout():
@@ -804,14 +862,14 @@ def _forget_login() -> None:
         SESSION_FILE.unlink(missing_ok=True)
         return
     if device:
-        SESSION_FILE.write_text(json.dumps(device, indent=4))
+        _write_session_file(device)
     else:
         SESSION_FILE.unlink(missing_ok=True)
 
 
 def _save_session():
     if _client:
-        _client.dump_settings(str(SESSION_FILE))
+        _write_session_file(_client.get_settings())
         logger.info("Session saved to %s", SESSION_FILE)
 
 
@@ -819,28 +877,28 @@ def save_signed_in_account() -> dict:
     """Record the signed-in account in its database and return it.
 
     Asks Instagram for the profile; if that fails (a Checkpoint right after a
-    login is common), falls back to what the client itself knows.
+    login is common), falls back to what is known without asking.
     """
     try:
         info = get_account_info()
     except Exception as e:
         logger.warning("get_account_info() failed (likely Checkpoint): %s", e)
-        cl = _client
-        if not (cl and cl.user_id):
-            raise
-        info = {
-            "pk": str(cl.user_id),
-            "username": cl.username or "unknown",
-            "full_name": "",
-            "profile_pic_url": None,
-        }
-    db.save_account(
-        pk=info["pk"],
-        username=info["username"],
-        full_name=info["full_name"],
-        profile_pic_url=info["profile_pic_url"],
-    )
+        info = known_account()
+    db.save_account(**info)
     return info
+
+
+def known_account() -> dict:
+    """The signed-in account as recorded earlier, without asking Instagram."""
+    if not (_client and _client.user_id):
+        raise RuntimeError("Not logged in")
+    recorded = db.get_account() or {}
+    return {
+        "pk": str(_client.user_id),
+        "username": recorded.get("username") or _client.username or "unknown",
+        "full_name": recorded.get("full_name") or "",
+        "profile_pic_url": recorded.get("profile_pic_url"),
+    }
 
 
 def get_account_info() -> dict:
@@ -867,14 +925,15 @@ def _with_delays(min_delay: float, max_delay: float):
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
-            if _client is None:
+            cl = _client  # kept: func may sign out
+            if cl is None:
                 return func(*args, **kwargs)  # let the function raise "Not logged in"
-            previous = _client.delay_range
-            _client.delay_range = [min_delay, max_delay]
+            previous = cl.delay_range
+            cl.delay_range = [min_delay, max_delay]
             try:
                 return func(*args, **kwargs)
             finally:
-                _client.delay_range = previous
+                cl.delay_range = previous
         return wrapper
     return decorator
 
@@ -888,7 +947,8 @@ def open_app() -> None:
 
     This doubles as a canary: if Instagram is already throttling or challenging
     the account, it says so here, on one cheap request, and the caller must not
-    go on to enumerate the entire follower list.
+    go on to enumerate the entire follower list. The same goes for having no
+    connection (ClientConnectionError).
     """
     if not _client:
         raise RuntimeError("Not logged in")
@@ -896,7 +956,7 @@ def open_app() -> None:
     _client.navigate("feed_timeline")
     try:
         _client.get_timeline_feed("warm_start_fetch")
-    except FATAL_SCAN_ERRORS:
+    except (*FATAL_SCAN_ERRORS, ClientConnectionError):
         raise
     except Exception as e:
         # Anything else here is cosmetic — a slow or empty feed is no reason to
@@ -905,12 +965,12 @@ def open_app() -> None:
 
 
 @_with_delays(SCAN_MIN_DELAY, SCAN_MAX_DELAY)
-def get_own_follower_count() -> Optional[int]:
-    """The follower count Instagram shows on this account's own profile.
+def get_own_counts() -> dict[str, int]:
+    """The "followers" and "following" counts on this account's own profile.
 
-    One request, made only when a listing looks far too short: it is how a scan
-    tells "the list came back incomplete" from "many people really left".
-    Returns None when it cannot be read; Instagram telling us to stop is raised.
+    One request, made only when a listing looks short: it is how a scan tells
+    "the list came back incomplete" from "these people are really gone". Empty
+    when it cannot be read; Instagram telling us to stop is raised.
     """
     if not _client:
         raise RuntimeError("Not logged in")
@@ -920,10 +980,9 @@ def get_own_follower_count() -> Optional[int]:
     except FATAL_SCAN_ERRORS:
         raise
     except Exception as e:
-        logger.warning("Could not read own follower count: %s", e)
-        return None
-    count = getattr(info, "follower_count", None)
-    return count if isinstance(count, int) else None
+        logger.warning("Could not read own profile counts: %s", e)
+        return {}
+    return {"followers": info.follower_count, "following": info.following_count}
 
 
 def _page_pause(page_index: int) -> None:
@@ -1069,7 +1128,7 @@ def check_user_status(user_pk: str, username: str) -> str:
         if info:
             return "active"
         return "active"
-    except (*FATAL_SCAN_ERRORS, SentryBlock):
+    except FATAL_SCAN_ERRORS:
         # These say nothing about this person; they say Instagram wants the
         # whole session to stop. Every one of them is a PrivateError subclass,
         # so without this clause the branch below caught them and reported
@@ -1167,19 +1226,26 @@ def find_user_by_username(username: str) -> Optional[dict]:
         user = _client.user_info_by_username_v1(username)
     except UserNotFound:
         return None
-    except (*FATAL_SCAN_ERRORS, SentryBlock):
-        raise
     return {"pk": str(user.pk), "username": user.username, "full_name": user.full_name or ""}
 
 
 @_with_delays(MIN_DELAY, MAX_DELAY)
 def unfollow_user(user_pk: str) -> bool:
-    """Unfollow a user by pk. Returns True on success."""
+    """Unfollow a user by pk. Returns True on success.
+
+    Raises InstagramError when trying again at once is no use or makes things
+    worse: a throttle, a security check, an ended session (which is signed out
+    here), no connection.
+    """
     if not _client:
         raise RuntimeError("Not logged in")
     try:
-        result = _client.user_unfollow(str(int(user_pk)))
-        return result
+        return _client.user_unfollow(str(int(user_pk)))
     except Exception as e:
         logger.error("Error unfollowing %s: %s", user_pk, e)
+        if isinstance(e, LoginRequired):
+            invalidate_session()
+        reason = describe(e)
+        if reason:
+            raise InstagramError(reason) from e
         return False

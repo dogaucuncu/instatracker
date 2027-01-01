@@ -111,9 +111,15 @@ def _require_saved_login() -> None:
 
 
 def _require_live_login() -> None:
-    """For commands that talk to Instagram: a session Instagram still accepts."""
-    if ig.is_logged_in() or ig.load_session():
-        return
+    """For commands that talk to Instagram: a session Instagram still accepts.
+
+    Call it while holding ig.exclusive(): it asks Instagram.
+    """
+    try:
+        if ig.is_logged_in() or ig.load_session():
+            return
+    except ig.InstagramError as e:
+        _fail(str(e))
     _fail("Giriş yapılmamış ya da oturum sona ermiş. Lütfen 'python cli.py login' komutunu çalıştırın.")
 
 
@@ -176,8 +182,12 @@ def login():
 def _login() -> None:
     # A saved session Instagram still accepts is reused: a password login
     # when none is needed is one of the strongest bot signals there is.
-    with console.status("[bold green]Kayıtlı oturum denetleniyor..."):
-        reused = ig.load_session()
+    try:
+        with console.status("[bold green]Kayıtlı oturum denetleniyor..."):
+            reused = ig.load_session()
+    except ig.InstagramError as e:
+        _fail(f"{e} (Kayıtlı oturumun duruyor; yerine şifreyle yeni giriş yapmak istersen "
+              f"önce 'python cli.py logout'.)")
     if reused:
         account = db.get_account() or ig.save_signed_in_account()
         console.print(
@@ -262,9 +272,11 @@ def scan():
     except tracker_service.ScanTooSoon as e:
         console.print(f"[yellow]⏳ {escape(str(e))}[/]")
         raise SystemExit(1)
-    if ig.busy():
-        _fail(ig.busy_message("tarama"))
-    _require_live_login()
+    try:
+        with ig.exclusive("tarama"):
+            _require_live_login()
+    except ig.Busy as e:
+        _fail(str(e))
 
     console.print(Panel("[bold cyan]🔍 Tarama Başlatılıyor...[/]", box=box.ROUNDED))
     console.print("[dim]Bu işlem hesabınızdaki takipçi sayısına bağlı olarak birkaç dakika sürebilir. "
@@ -304,38 +316,39 @@ def scan():
 def unfollowers():
     """Sizi takipten çıkan kullanıcıları listele."""
     _require_saved_login()
-    _print_event_table(db.get_events(event_type="unfollowed", limit=100), "👋 Takipten Çıkanlar", "unfollowed")
+    _print_event_table("👋 Takipten Çıkanlar", "unfollowed")
 
 
 @cli.command()
 def blockers():
     """Sizi engelleyen kullanıcıları listele."""
     _require_saved_login()
-    _print_event_table(db.get_events(event_type="blocked", limit=100), "🚫 Engelleyenler", "blocked")
+    _print_event_table("🚫 Engelleyenler", "blocked")
 
 
 @cli.command()
 def deactivated():
     """Hesabını kapatan/devre dışı bırakan kullanıcıları listele."""
     _require_saved_login()
-    _print_event_table(db.get_events(event_type="deactivated", limit=100), "⛔ Hesap Kapatanlar", "deactivated")
+    _print_event_table("⛔ Hesap Kapatanlar", "deactivated")
 
 
 @cli.command()
 def new_followers():
     """Yeni takipçileri listele."""
     _require_saved_login()
-    _print_event_table(db.get_events(event_type="new_follower", limit=100), "🆕 Yeni Takipçiler", "new_follower")
+    _print_event_table("🆕 Yeni Takipçiler", "new_follower")
 
 
-def _print_event_table(events: list, title: str, event_type: str):
+def _print_event_table(title: str, event_type: str):
+    events = db.get_events(event_type=event_type, limit=-1)
     if not events:
         console.print(f"[yellow]Henüz kayıtlı {title.lower()} yok.[/]")
         return
 
     departure = event_type in ("unfollowed", "blocked", "deactivated")
     table = Table(title=title, box=box.ROUNDED, show_lines=True)
-    table.add_column("#", style="dim", width=4)
+    table.add_column("#", style="dim", min_width=4)
     table.add_column("Kullanıcı Adı", style="bold magenta")
     table.add_column("Ad Soyad", style="white")
     table.add_column("Ne zaman (iki tarama arası)", style="dim")
@@ -371,7 +384,7 @@ def _ask_instagram_who(username: str) -> Optional[dict]:
     except ig.Busy as e:
         _fail(str(e))
     except Exception as e:
-        _fail(f"Instagram'da arama yapılamadı: {e}")
+        _fail(f"Instagram'da arama yapılamadı: {ig.describe(e) or e}")
 
 
 def _resolve_person(username: str) -> dict:
@@ -434,7 +447,7 @@ def unfollow(username: str):
             _require_live_login()
             with console.status(f"[yellow]{who} takipten çıkılıyor..."):
                 success = ig.unfollow_user(person["user_pk"])
-    except ig.Busy as e:
+    except (ig.Busy, ig.InstagramError) as e:
         _fail(str(e))
 
     if not success:

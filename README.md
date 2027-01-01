@@ -21,7 +21,7 @@
 | 🚫 **Engelleyenler** | Profiline erişimi kesilen hesapları listeler (aşağıdaki nota bakın) |
 | ⛔ **Hesap Kapatanlar** | Devre dışı bırakılan / silinen hesapları gösterir |
 | ⚠️ **Hâlâ Takip Ettiklerim** | Sizi takipten çıkmasına rağmen hâlâ takip ettiğiniz kişiler |
-| 🆕 **Yeni Takipçiler** | Son taramada gelen yeni takipçiler |
+| 🆕 **Yeni Takipçiler** | İlk taramadan sonra gelen takipçiler |
 | 🕐 **Tarama Geçmişi** | Tüm geçmiş taramaların detaylı özeti |
 | 🔄 **Karşılaştırmalı Analiz** | Her taramada önceki snapshot ile karşılaştırma |
 | 🔒 **Yerel Kayıt** | Kayıtlar ve oturum yalnızca bu bilgisayarda tutulur; uygulama yalnızca Instagram'ın kendisiyle konuşur (profil fotoğrafları da Instagram'dan yüklenir) |
@@ -91,6 +91,7 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8000
 
 1. **Giriş Yap** — Instagram kullanıcı adı ve şifreni gir
    - 2FA (SMS / TOTP / Cihaz Onayı) tam desteklenir
+   - Instagram bunun dışında bir güvenlik doğrulaması isterse telefondaki Instagram'dan onaylanır; uygulama sizin yerinize cevap vermez
    - Şifre hiçbir yerde saklanmaz
 
 2. **İlk Tarama** — "Şimdi tara" düğmesine bas
@@ -106,11 +107,12 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8000
 **Tarama hakkında:**
 - Bir tarama **birkaç dakika** sürer. İstekler arasında bilerek beklenir; hızlandırmak hesabın kısıtlanmasına yol açar.
 - İki tarama arasında **en az 20 dakika** olmalı (`backend/config.py` → `MIN_SCAN_INTERVAL_MINUTES`). Arka arkaya tam liste çekmek Instagram'ın "Daha Sonra Tekrar Dene" kısıtlamasının en yaygın sebebidir. Bu kural hem web arayüzü hem CLI için geçerlidir.
-- Tarama sunucuda çalışır: sayfayı yenileseniz ya da tarayıcı sekmesini kapatıp yeniden açsanız da devam eder ve arayüz kaldığı yerden izler. `start.bat` penceresini kapatırsanız sunucuyla birlikte tarama da durur; yarıda kalan tarama, sunucu bir sonraki açılışında "başarısız" olarak kapatılır.
+- Tarama sunucuda çalışır: sayfayı yenileseniz ya da tarayıcı sekmesini kapatıp yeniden açsanız da devam eder ve arayüz kaldığı yerden izler. `start.bat` penceresini kapatırsanız sunucuyla birlikte tarama da durur; yarıda kalan tarama geçmişte "Hata" olarak görünür ve hiçbir kayıt bırakmaz.
 - Listeden kaybolan her kişi, gerçekten ayrıldığından emin olmak için Instagram'a tek tek sorulur. Bir taramada **en çok 25 kişi** sorgulanır (`MAX_PERSON_CHECKS_PER_SCAN`); kalanlar sonraki taramalarda denetlenir.
-- Liste bir anda olağandışı kısalırsa, profildeki takipçi sayısıyla karşılaştırılır. Liste eksik gelmişse tarama hiçbir şey kaydetmeden durur ve kimse tek tek sorgulanmaz.
+- Liste bir anda olağandışı kısalırsa, profildeki takipçi sayısıyla karşılaştırılır. Liste eksik gelmişse tarama hiçbir şey kaydetmeden durur ve kimse tek tek sorgulanmaz. Takip ettiklerinizin listesi eksik gelirse tarama sürer, ama önceki liste ve "Hâlâ takip ediyorsun" işaretleri korunur.
 - Tarama sürerken takipten çıkma, giriş ve çıkış yapılamaz (aynı anda Instagram'a iki işlem gitmez); tarama bitince tekrar deneyin.
 - Instagram oturumu tarama sırasında sona ererse uygulama giriş ekranına döner; kayıtlarınız yerinde kalır.
+- İnternet yokken de açılır ve kayıtlar okunur. Kayıtlı oturum bu yüzden sona ermiş sayılmaz; şifre yalnızca Instagram oturumu kapattıysa sorulur.
 
 ### Terminal (CLI) Kullanımı
 
@@ -150,11 +152,11 @@ python cli.py unfollow <kullanici_adi>
 python cli.py logout
 ```
 
-- Listeleme komutları (`unfollowers`, `stats`, `status` …) yalnızca kayıtlı verileri gösterir; Instagram'a istek atmaz, internet olmadan da çalışır.
+- Listeleme komutları (`unfollowers`, `stats`, `status` …) yalnızca kayıtlı verileri, tamamını gösterir; Instagram'a istek atmaz, internet olmadan da çalışır.
 - Tarihler bilgisayarın saat diliminde, "iki tarama arası" aralık olarak gösterilir (Instagram takipten çıkma anını kaydetmez).
 - Girişte Instagram telefondan onay isterse CLI bekler; onayladıktan sonra "evet" demen yeterli. Geçerli bir oturum varsa yeniden şifre sorulmaz.
 - `unfollow`, adını değiştirmiş birini de bulur: kayıtlarda o ad yoksa ya da birden çok kişide geçiyorsa Instagram'a tek bir istekle kimde olduğunu sorar. Taramalar da kayıtlardaki adları güncel listelere göre yeniler.
-- Web arayüzünde tarama sürerken CLI'den tarama, takipten çıkma, giriş ve çıkış yapılamaz (ve tersi).
+- Web arayüzünde tarama sürerken CLI'den tarama, takipten çıkma, giriş ve çıkış yapılamaz (ve tersi). Sayfayı açtığınızda ya da "Şimdi tara" dediğinizde CLI'de bir tarama sürüyorsa arayüz onu izler ve bitince sonucunu bildirir.
 - Hata ayrıntıları terminale değil `data/cli.log` dosyasına yazılır. Bir komut başarısız olursa çıkış kodu 1, Ctrl+C ile durdurulursa 130 olur.
 
 ---
@@ -217,7 +219,7 @@ instatracker/
 
 - ✅ Tüm veriler **yalnızca kendi bilgisayarınızda** saklanır
 - ✅ Şifreniz hiçbir zaman veritabanına yazılmaz
-- ✅ Instagram oturumu `data/session.json` dosyasında yerel olarak tutulur. Çıkış yapınca oturum bilgileri silinir, cihaz kimliği kalır: sonraki giriş Instagram'ın tanıdığı aynı telefondan gelir
+- ✅ Instagram oturumu `data/session.json` dosyasında yerel olarak tutulur; Linux ve macOS'ta `data/` klasörü bilgisayarın diğer kullanıcılarına kapatılır (Windows'ta kullanıcı klasörünüzün içindeyse zaten kapalıdır). Çıkış yapınca oturum bilgileri silinir, cihaz kimliği kalır: sonraki giriş Instagram'ın tanıdığı aynı telefondan gelir
 - ✅ Her Instagram hesabının kayıtları ayrı bir dosyada tutulur (`data/instatracker-<hesap-id>.db`); hesap değiştirince listeler birbirine karışmaz
 - ✅ Kayıt dosyası sınırsız büyümez: yalnızca son 30 taramanın listeleri saklanır (olaylar ve tarama geçmişi silinmez)
 - ✅ İstekler arasında rastgele bekleme, sayfalar arası "okuma molası" ve taramalar arasında zorunlu bekleme süresi ile bot tespiti azaltılır

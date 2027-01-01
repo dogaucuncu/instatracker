@@ -121,6 +121,13 @@ class _TrustStoreAdapter(HTTPAdapter):
 class HardenedClient(Client):
     """instagrapi Client with the bot-shaped defaults removed."""
 
+    # Left on (the default), instagrapi answers Instagram's security checks by
+    # itself: it asks for the emailed code on the server's console while the web
+    # page hangs, and fills a missing birthday of the real account with a random
+    # date. Off, every check arrives as ChallengeRequired, and the user confirms
+    # it on their phone.
+    with_challenge_flow = False
+
     def __init__(self, settings: dict | None = None, *args, **kwargs):
         # These must exist before super().__init__() runs: it calls init(),
         # which builds base_headers, which reads them.

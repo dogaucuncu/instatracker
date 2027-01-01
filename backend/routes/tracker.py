@@ -1,5 +1,6 @@
 import logging
 import threading
+from typing import Optional
 from fastapi import APIRouter, HTTPException, BackgroundTasks
 from services import instagram_service as ig
 from services import tracker_service
@@ -8,31 +9,27 @@ import database as db
 router = APIRouter(prefix="/api/scan", tags=["scan"])
 logger = logging.getLogger(__name__)
 
-# Global scan state
-_scan_state: dict = {"running": False, "result": None, "error": None}
+# The last scan started from this page: is it still going, and if not, how did it
+# end (the answer /status gives) and when.
+_scan_state: dict = {"running": False, "outcome": None, "ended_at": ""}
 # Guards the check-and-set of _scan_state["running"]: two clicks arriving
 # together must not both see "not running" and both queue a scan.
 _start_lock = threading.Lock()
 
 
 def _do_scan():
-    global _scan_state
     try:
-        result = tracker_service.run_scan()
-        _scan_state["result"] = result
-        _scan_state["error"] = None
+        _scan_state["outcome"] = {"status": "completed", "result": tracker_service.run_scan()}
     except Exception as e:
-        _scan_state["error"] = str(e)
-        _scan_state["result"] = None
+        _scan_state["outcome"] = {"status": "error", "message": str(e)}
     finally:
+        _scan_state["ended_at"] = db.utcnow().isoformat()
         _scan_state["running"] = False
 
 
 @router.post("/start")
 def start_scan(background_tasks: BackgroundTasks):
     """Start a new follower scan in the background."""
-    global _scan_state
-
     if not ig.is_logged_in():
         raise HTTPException(401, "Önce giriş yapmalısınız.")
 
@@ -47,7 +44,7 @@ def start_scan(background_tasks: BackgroundTasks):
         except tracker_service.ScanTooSoon as e:
             raise HTTPException(429, str(e))
 
-        _scan_state = {"running": True, "result": None, "error": None}
+        _scan_state["running"] = True
     background_tasks.add_task(_do_scan)
 
     return {"status": "started", "message": "Tarama başlatıldı. Bu işlem birkaç dakika sürebilir..."}
@@ -55,22 +52,22 @@ def start_scan(background_tasks: BackgroundTasks):
 
 @router.get("/status")
 def scan_status():
-    """Get current scan status."""
-    global _scan_state
-
-    if _scan_state["running"]:
+    """Is a scan running, here or in the CLI? If not, how did the last one end?"""
+    last = next(iter(tracker_service.scan_history(1)), None)
+    if _scan_state["running"] or (last and last["status"] == "running"):
         return {"status": "running", "message": "Tarama devam ediyor..."}
 
-    if _scan_state["error"]:
-        return {"status": "error", "message": _scan_state["error"]}
+    if last and last["started_at"] > _scan_state["ended_at"]:
+        # Not started from here: the history is all there is to know about it.
+        if last["status"] == "completed":
+            message = tracker_service.summary(last["lost_followers"], last["new_followers"])
+            return {"status": "completed", "result": {"message": message}}
+        return {"status": "error", "message": last["error_message"]}
 
-    if _scan_state["result"]:
-        return {"status": "completed", "result": _scan_state["result"]}
-
-    return {"status": "idle", "message": "Tarama bekleniyor."}
+    return _scan_state["outcome"] or {"status": "idle", "message": "Tarama bekleniyor."}
 
 
 @router.get("/history")
-def scan_history(limit: int = 20):
-    """Get scan history."""
-    return db.get_scan_history(limit)
+def scan_history(limit: int = 20, before: Optional[int] = None):
+    """Get scan history, newest first; before=<id> continues after that scan."""
+    return tracker_service.scan_history(limit, before)

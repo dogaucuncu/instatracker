@@ -1,15 +1,12 @@
 import logging
 import time
 import random
+from contextlib import suppress
 from datetime import datetime, timedelta
+from functools import cache
+from typing import Callable, Optional
 
-from instagrapi.exceptions import (
-    ClientThrottledError,
-    FeedbackRequired,
-    LoginRequired,
-    PleaseWaitFewMinutes,
-    RateLimitError,
-)
+from instagrapi.exceptions import ClientConnectionError, LoginRequired
 
 import database as db
 from services import instagram_service as ig
@@ -31,7 +28,7 @@ class ScanTooSoon(Exception):
 
 
 class EmptyFetch(Exception):
-    """Raised when Instagram returns an empty list that used to have entries."""
+    """Raised when Instagram returns an empty list that should have entries."""
 
 
 class IncompleteFetch(Exception):
@@ -67,15 +64,18 @@ def check_scan_allowed() -> None:
         )
 
 
-def _reject_empty_fetch(label: str, fetched: list, previous_loader) -> None:
-    """Abort the scan when a list came back empty but was not empty before.
+def _reject_empty_fetch(label: str, fetched: list, previous: Optional[list],
+                        profile_count: Callable[[], Optional[int]]) -> None:
+    """Abort the scan when a list came back empty but should not be.
 
-    An account really can follow nobody, so an empty list is only suspicious
-    when the previous snapshot had entries.
+    An account really can follow nobody: an empty list is believed if the last
+    scan's was empty too, or else if the profile says 0. In the first scan
+    (previous is None) also if the profile cannot be read.
     """
-    if fetched:
+    if fetched or previous == []:
         return
-    if not previous_loader():
+    expected = profile_count()
+    if expected == 0 or (expected is None and previous is None):
         return
     raise EmptyFetch(
         f"Instagram {label} listesini boş döndürdü. Bu genellikle geçici bir "
@@ -97,7 +97,24 @@ def run_scan() -> dict:
         # Checked again under the lock: two requests that both passed the
         # check above must not both scan.
         check_scan_allowed()
+        db.close_interrupted_scans()
         return _run_scan()
+
+
+def scan_history(limit: int, before: Optional[int] = None) -> list[dict]:
+    """db.get_scan_history(), where "running" means that the scan really is.
+
+    A scan holds the Instagram lock until it ends, here or in the CLI. A row that
+    says "running" while the lock is free belongs to a process that was killed.
+    """
+    if db.get_current_scan():
+        with suppress(ig.Busy), ig.exclusive("kontrol"):
+            db.close_interrupted_scans()
+    return db.get_scan_history(limit, before)
+
+
+def summary(lost: int, new: int) -> str:
+    return f"Tarama tamamlandı. {lost} kişi takibi bıraktı, {new} yeni takipçi var."
 
 
 def _listing_looks_incomplete(lost: int, previous: int) -> bool:
@@ -117,12 +134,16 @@ def _run_scan() -> dict:
     """
     scan_id = db.create_scan()
     events_created = 0
+    reached_instagram = False
+    # The counts on the profile, asked for only if a list looks short, and once.
+    profile_counts = cache(ig.get_own_counts)
 
     try:
         # ── 1. Fetch from Instagram ────────────────────────────────────────
         # Land on the feed first so the follower list is not the opening
         # request of the session.
         ig.open_app()
+        reached_instagram = True
 
         logger.info("[Scan %d] Fetching followers...", scan_id)
         current_followers = ig.get_followers()
@@ -143,14 +164,20 @@ def _run_scan() -> dict:
         # ── 2. Load previous snapshot for comparison ───────────────────────
         is_first_scan = db.get_snapshot_count() == 0
         previous_followers = db.get_latest_follower_snapshot_users()  # Before saving new one
+        previous_following = db.get_latest_following_snapshot_users()
 
         # ── 2b. Reject a fetch that came back suspiciously empty ───────────
         # A soft-blocked account gets HTTP 200 with an empty user array rather
         # than an error. Trusting that would be destructive: an empty follower
         # list makes *every* existing follower look like they unfollowed, and an
         # empty following list would clear every "Hala Takip Ediyorsunuz" flag.
-        _reject_empty_fetch("takipçi", current_followers, db.get_latest_follower_snapshot_users)
-        _reject_empty_fetch("takip edilen", current_following, db.get_latest_following_snapshot_users)
+        # As the first scan's baseline, it would make everyone a new follower.
+        _reject_empty_fetch("takipçi", current_followers,
+                            None if is_first_scan else previous_followers,
+                            lambda: profile_counts().get("followers"))
+        _reject_empty_fetch("takip edilen", current_following,
+                            None if is_first_scan else previous_following,
+                            lambda: profile_counts().get("following"))
 
         if is_first_scan:
             # One transaction: the baseline and the finished scan row land together.
@@ -189,7 +216,7 @@ def _run_scan() -> dict:
         # incomplete fetch, and checking every "missing" person would be hours
         # of scraping-shaped traffic over people who never left.
         if _listing_looks_incomplete(len(lost_pks), len(previous_follower_pks)):
-            expected = ig.get_own_follower_count()
+            expected = profile_counts().get("followers")
             fetched = len(current_followers)
             if expected is None or fetched < LISTING_COMPLETE_SHARE * expected:
                 shown = "okunamadı" if expected is None else f"{expected} takipçi gösteriyor"
@@ -204,6 +231,20 @@ def _run_scan() -> dict:
                 "[Scan %d] %d missing, but the list (%d) matches the profile count (%d): "
                 "real departures", scan_id, len(lost_pks), fetched, expected,
             )
+
+        # The same question for the following list, if anyone is missing from it.
+        # Nobody is looked up because of this list, so a short one does not stop
+        # the scan: it only proves nothing about the people it leaves out.
+        previous_following_pks = {u["user_pk"] for u in previous_following}
+        following_short_of = None   # the count on the profile, if the list is well short of it
+        if previous_following_pks - current_following_pks:
+            expected = profile_counts().get("following")
+            if expected is not None and len(current_following) < LISTING_COMPLETE_SHARE * expected:
+                following_short_of = expected
+                logger.warning(
+                    "[Scan %d] Following list is short: %d of %d; keeping the previous one",
+                    scan_id, len(current_following), expected,
+                )
 
         # At most MAX_PERSON_CHECKS_PER_SCAN people are looked up per scan. The
         # rest stay in the snapshot unverified, like a check that could not
@@ -284,20 +325,20 @@ def _run_scan() -> dict:
         # whose events were never written.
         with db.transaction():
             db.save_follower_snapshot(scan_id, current_followers + kept, assumed_pks=assumed_pks)
-            db.save_following_snapshot(scan_id, current_following)
+            if following_short_of is None:
+                db.save_following_snapshot(scan_id, current_following)
 
             # Re-derive still_following for every past event: a single scan only
             # meets the people who changed during it, so an old event would
             # otherwise keep its original flag forever.
-            changed = db.sync_still_following(current_following_pks)
+            changed = db.sync_still_following(current_following_pks, complete=following_short_of is None)
             if changed:
                 logger.info("[Scan %d] Refreshed still_following on %d event(s)", scan_id, changed)
 
-            # Close departures for anyone who is back. Only people known to follow
-            # count: the undecided were not seen, so they cannot be said to have
-            # returned.
-            present_pks = current_follower_pks | {as_follower(u)["pk"] for u in still_here}
-            returned = db.sync_returned(present_pks)
+            # Close departures for anyone who is back. Whoever was in the previous
+            # snapshot had come back by then, even if they are leaving again now:
+            # nobody ever has two open departures.
+            returned = db.sync_returned(current_follower_pks | previous_follower_pks)
             if returned:
                 logger.info("[Scan %d] Closed %d departure event(s): back in the list", scan_id, returned)
 
@@ -309,10 +350,9 @@ def _run_scan() -> dict:
 
             for user, event_type, status in departures:
                 pk = user.get("pk") or user.get("user_pk")
-                still_following = pk in current_following_pks
-                # Skip if an identical event was already recorded today.
-                if db.event_exists_today(pk, event_type):
-                    continue
+                still_following = pk in current_following_pks or (
+                    following_short_of is not None and pk in previous_following_pks
+                )
                 db.save_event(
                     user_pk=pk,
                     username=user["username"],
@@ -330,8 +370,6 @@ def _run_scan() -> dict:
 
             for pk in new_pks:
                 user = current_follower_map[pk]
-                if db.event_exists_today(pk, "new_follower"):
-                    continue
                 db.save_event(
                     user_pk=pk,
                     username=user["username"],
@@ -358,10 +396,7 @@ def _run_scan() -> dict:
             lost_recorded = len(departures)
             db.complete_scan(scan_id, len(new_pks), lost_recorded)
 
-        message = (
-            f"Tarama tamamlandı. {lost_recorded} kişi takibi bıraktı, "
-            f"{len(new_pks)} yeni takipçi var."
-        )
+        message = summary(lost_recorded, len(new_pks))
         if returned:
             message += f" {returned} kişi geri döndüğü için kaydı kapatıldı."
         if unconfirmed:
@@ -380,6 +415,12 @@ def _run_scan() -> dict:
                 f"çok {MAX_PERSON_CHECKS_PER_SCAN} kişi); sonraki taramalarda "
                 f"denetlenecek."
             )
+        if following_short_of is not None:
+            message += (
+                f" Takip ettiklerinin listesi eksik geldi ({len(current_following)} kişi; "
+                f"profil {following_short_of} gösteriyor): önceki liste ve “Hâlâ takip "
+                f"ediyorsun” işaretleri olduğu gibi bırakıldı."
+            )
 
         return {
             "scan_id": scan_id,
@@ -394,41 +435,21 @@ def _run_scan() -> dict:
             "message": message,
         }
 
-    except (PleaseWaitFewMinutes, ClientThrottledError, RateLimitError, FeedbackRequired) as e:
-        # Instagram asked us to stop. Say so plainly instead of letting the
-        # user hit "Tara" again, which is what turns a short throttle into a
-        # multi-day restriction.
-        logger.warning("[Scan %d] Throttled by Instagram: %s", scan_id, e)
-        user_msg = (
-            "Instagram şu an bu hesaptan çok sık işlem yapıldığını düşünüyor ve "
-            "istekleri geçici olarak sınırlıyor. Birkaç saat (gerekirse 24 saat) "
-            "hiç tarama yapmadan bekleyin; bu sürede telefondan normal şekilde "
-            "Instagram kullanmanız kısıtlamanın daha hızlı kalkmasına yardımcı olur."
-        )
-        db.fail_scan(scan_id, user_msg)
-        raise RuntimeError(user_msg) from e
-
-    except LoginRequired as e:
-        # The token is dead: every later request would fail the same way. Sign
-        # out locally (the device is kept) so the interface asks for a login
-        # instead of offering scans that cannot work. Recorded first, while the
-        # account's own database is still the one in use.
-        user_msg = (
-            "Instagram oturumu sona erdi; lütfen yeniden giriş yapın. "
-            "Kayıtlarınız yerinde duruyor."
-        )
-        db.fail_scan(scan_id, user_msg)
-        ig.invalidate_session()
-        raise RuntimeError(user_msg) from e
-
     except Exception as e:
-        err_str = str(e)
-        logger.error("[Scan %d] Error: %s", scan_id, err_str, exc_info=True)
-        if "expecting value" in err_str.lower() or "challenge" in err_str.lower():
-            user_msg = "Instagram güvenlik doğrulaması istiyor. Lütfen telefondan Instagram'a girip 'Bendim' diyerek onaylayın ve tekrar deneyin."
-        else:
-            user_msg = err_str
-        db.fail_scan(scan_id, user_msg)
+        reason = ig.describe(e)
+        logger.error("[Scan %d] Error: %s", scan_id, e, exc_info=reason is None)
+        # Without a connection nothing was asked of Instagram, so the next scan
+        # need not keep its distance from this one.
+        offline = isinstance(e, ClientConnectionError) and not reached_instagram
+        db.fail_scan(scan_id, reason or str(e), status="offline" if offline else "failed")
+        if isinstance(e, LoginRequired):
+            # The token is dead: every later request would fail the same way.
+            # Sign out locally (the device is kept) so the interface asks for a
+            # login instead of offering scans that cannot work. Only now that the
+            # failure is recorded: this leaves the account's own database.
+            ig.invalidate_session()
+        if reason:
+            raise ig.InstagramError(reason) from e
         raise
 
     except BaseException:

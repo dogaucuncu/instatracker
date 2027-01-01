@@ -1,3 +1,4 @@
+import contextlib
 import os
 from pathlib import Path
 
@@ -7,6 +8,11 @@ BASE_DIR = Path(__file__).parent.parent
 # Data directory for DB and session files
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
+# Closed to the computer's other users: whoever can read session.json can use the
+# Instagram account. Some disks have no permissions to set (exFAT), and on Windows
+# this changes nothing: what is in a user's own folder is closed to the others there.
+with contextlib.suppress(OSError):
+    DATA_DIR.chmod(0o700)
 
 # Database. Every Instagram account gets its own file, so two accounts' lists
 # never meet: comparing one account's followers against another's would make
@@ -83,11 +89,6 @@ LISTING_COMPLETE_SHARE = 0.9
 # few thousand accounts); nothing reads anything but the latest once events
 # have their dates recorded, so older ones are deleted.
 SNAPSHOTS_TO_KEEP = 30
-
-# A scan row still marked "running" after this long belongs to a process that
-# was killed mid-scan. Older rows are closed as interrupted on startup; younger
-# ones are left alone, since another process (the CLI) may really be running.
-STALE_SCAN_HOURS = 3
 
 # Longer pacing for the more sensitive per-user requests (status checks on
 # lost followers, unfollows). Individual user_info lookups are the calls that

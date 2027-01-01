@@ -36,7 +36,7 @@ class TwoFARequest(BaseModel):
     @field_validator("code")
     @classmethod
     def validate_code(cls, v: str) -> str:
-        v = v.strip()
+        v = re.sub(r'[\s-]', '', v)   # authenticator apps and messages show it as "123 456"
         if not re.match(r'^[0-9]{4,8}$', v):
             raise ValueError("Doğrulama kodu sadece 4-8 haneli rakam olmalıdır.")
         return v

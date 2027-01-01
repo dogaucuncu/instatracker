@@ -131,13 +131,14 @@ function initial(name) {
 /* ── Toasts ─────────────────────────────────────────────────────────────── */
 const TOAST_ICON = { done: 'i-settled', problem: 'i-open', info: 'i-info' };
 
-function toast(message, kind = 'info', ms = 5000) {
+function toast(message, kind = 'info') {
   const node = el('p', { class: 'toast toast--' + kind }, [
     icon(TOAST_ICON[kind] || 'i-info'),
     el('span', { text: message }),
   ]);
   $('toasts').append(node);
-  window.setTimeout(() => node.remove(), ms);
+  // Long enough to be read: "wait a few hours" is four lines, not a glance.
+  window.setTimeout(() => node.remove(), Math.max(5000, message.length * 60));
 }
 
 /* ── Screens ────────────────────────────────────────────────────────────── */
@@ -209,22 +210,45 @@ async function enterApp(account) {
 }
 
 /**
- * The session ended while the app was open: the server was restarted, or it
- * was signed out from somewhere else. Only acts from the app screen; on the
- * sign-in screen a 401 is simply a wrong password, shown where it happened.
+ * The server is not signed in, although the app is open. If it was restarted, it
+ * takes the saved login up again when asked, and the app carries on: a password
+ * is asked for only when that is gone. Resolves to whether the app carries on.
  */
-function sessionExpired() {
-  if (!state.account) return;
+async function signBackIn() {
+  let res;
+  try {
+    res = await api.authStatus();
+  } catch (err) {
+    toast(err.message, 'problem'); // that says nothing about the login
+    return false;
+  }
+  if (!state.account) return false; // signed out in the meantime
+  if (res.logged_in && res.account.pk === state.account.pk) {
+    if (res.notice) toast(res.notice, 'problem');
+    return true;
+  }
   state.account = null;
   stopPolling();
   if (!$('scrim').classList.contains('hidden')) closeDialog();
+  if (res.logged_in) { // as someone else, from the command line
+    enterApp(res.account);
+    return false;
+  }
   showGate();
   showStep('step-password');
   showLoginError('Oturum sona erdi. Devam etmek için yeniden giriş yap.');
   $('inp-username').focus();
+  return false;
 }
 
-api.onUnauthorized = sessionExpired;
+// Only acts from the app screen; on the sign-in screen a 401 is simply a wrong
+// password, shown where it happened. Requests refused together share one answer.
+let signingBackIn = null;
+api.onUnauthorized = async () => {
+  if (!state.account) return false;
+  signingBackIn ??= signBackIn().finally(() => { signingBackIn = null; });
+  return signingBackIn;
+};
 
 $('form-login').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -317,7 +341,7 @@ $('btn-logout').addEventListener('click', async () => {
       // A scan holds the Instagram session; signing out under it would cut it
       // off halfway. Stay in, and keep following the scan.
       state.account = account;
-      toast(err.message || 'Tarama sürerken çıkış yapılamaz.', 'problem', 8000);
+      toast(err.message || 'Tarama sürerken çıkış yapılamaz.', 'problem');
       resumeScanIfRunning();
       return;
     }
@@ -365,7 +389,7 @@ async function loadStats() {
     $('count-deactivated').textContent = num(s.deactivated);
     $('count-new-followers').textContent = num(s.new_followers);
   } catch (err) {
-    if (err.status === 401) return; // sessionExpired() has already said so
+    if (err.status === 401) return; // signBackIn() has already said so
     toast('Özet yüklenemedi: ' + (err.message || 'bilinmeyen hata'), 'problem');
   }
 }
@@ -428,6 +452,47 @@ const LOADERS = {
   'scan-history': api.scanHistory.bind(api),
 };
 
+// Rows shown at a time. One more is asked for, to know whether any are left.
+const pageSize = (name) => (name === 'scan-history' ? 20 : 200);
+
+/**
+ * The rows of a list, and a button that brings the older ones as long as there
+ * are any. Returns the table body and the paragraph that holds the button.
+ */
+function pagedRows(name, firstRows, toRow) {
+  const size = pageSize(name);
+  const label = 'Daha eski kayıtları göster';
+  const body = el('tbody');
+  const button = el('button', { type: 'button', class: 'btn btn-sm', text: label });
+  const more = el('p', { class: 'more' }, [button]);
+  let last;
+
+  function add(rows) {
+    for (const row of rows.slice(0, size)) {
+      body.append(toRow(row));
+      last = row.id;
+    }
+    more.classList.toggle('hidden', rows.length <= size);
+  }
+
+  button.addEventListener('click', async () => {
+    setBusy(button, true, 'Yükleniyor…');
+    try {
+      add(await LOADERS[name](size + 1, last));
+    } catch (err) {
+      if (err.status !== 401) toast(err.message || 'Kayıtlar okunamadı.', 'problem');
+    } finally {
+      setBusy(button, false, label);
+      // The button keeps the focus, or hands it to the list if it has gone.
+      if (more.classList.contains('hidden')) $('panel-' + name).focus({ preventScroll: true });
+      else button.focus({ preventScroll: true });
+    }
+  });
+
+  add(firstRows);
+  return [body, more];
+}
+
 async function loadTab(name) {
   const panel = $('panel-' + name);
   if (!panel) return;
@@ -435,7 +500,7 @@ async function loadTab(name) {
   panel.append(el('p', { class: 'note', text: 'Yükleniyor…' }));
   let rows;
   try {
-    rows = await LOADERS[name]();
+    rows = await LOADERS[name](pageSize(name) + 1);
   } catch (err) {
     clear(panel);
     panel.append(emptyState('Kayıtlar okunamadı', err.message || 'Sunucuya ulaşılamadı.'));
@@ -556,8 +621,8 @@ function renderPeople(rows, kind) {
     actionable && el('th', { scope: 'col', class: 'col-action', text: 'İşlem' }),
   ].filter(Boolean));
 
-  const body = el('tbody');
-  for (const person of rows) {
+  const toRow = (person) => {
+    const row = el('tr');
     const cells = [
       personCell(person),
       el('td', { class: 'col-date', text: span(person.window_start, person.detected_at) }),
@@ -573,7 +638,11 @@ function renderPeople(rows, kind) {
           class: 'btn btn-signal btn-sm',
           text: 'Takibi bırak',
         });
-        button.addEventListener('click', () => askUnfollow(person.user_pk, person.username));
+        button.addEventListener('click', () => askUnfollow(person, () => {
+          // In place: loaded again, a long list would jump back to its start.
+          if (row.isConnected) row.replaceWith(toRow({ ...person, still_following: false }));
+          else loadTab(kind); // a scan that ended in the meantime has redrawn it
+        }));
         cells.push(el('td', { class: 'col-action' }, [button]));
       } else {
         cells.push(el('td', {}, [
@@ -582,8 +651,10 @@ function renderPeople(rows, kind) {
         cells.push(el('td', { class: 'col-action' }));
       }
     }
-    body.append(el('tr', {}, cells));
-  }
+    row.append(...cells);
+    return row;
+  };
+  const [body, more] = pagedRows(kind, rows, toRow);
 
   return el('div', {}, [
     el('p', { class: 'register-note', text: copy.note }),
@@ -594,6 +665,7 @@ function renderPeople(rows, kind) {
         body,
       ]),
     ]),
+    more,
   ]);
 }
 
@@ -601,6 +673,7 @@ const SCAN_STATUS = {
   completed: 'Tamamlandı',
   running: 'Sürüyor',
   failed: 'Hata',
+  offline: 'Bağlantı yok',
   first_scan: 'İlk tarama',
 };
 
@@ -609,36 +682,38 @@ function renderHistory(rows) {
     return emptyState('Tarama geçmişi boş', 'İlk taramadan sonra her tarama buraya tarihiyle işlenir.');
   }
 
-  const body = el('tbody');
-  rows.forEach((scan, index) => {
+  const [body, more] = pagedRows('scan-history', rows, (scan) => {
     const baseline = scan.status === 'first_scan';
-    body.append(el('tr', {}, [
-      el('td', { class: 'col-num', text: String(rows.length - index) }),
+    return el('tr', {}, [
+      el('td', { class: 'col-num', text: String(scan.id) }),
       el('td', { class: 'col-date', text: when(scan.started_at) }),
       el('td', { class: 'col-date', text: scan.completed_at ? when(scan.completed_at) : '—' }),
       el('td', { text: SCAN_STATUS[scan.status] || scan.status || '—' }),
       el('td', { class: 'col-num outcome-gain', text: baseline ? '—' : '+' + num(scan.new_followers) }),
       el('td', { class: 'col-num outcome-loss', text: baseline ? '—' : '-' + num(scan.lost_followers) }),
       el('td', { class: 'note', text: scan.error_message || '' }),
-    ]));
+    ]);
   });
 
-  return el('div', { class: 'register-scroll' }, [
-    el('table', { class: 'register' }, [
-      el('caption', { class: 'sr-only', text: 'Tarama geçmişi' }),
-      el('thead', {}, [
-        el('tr', {}, [
-          el('th', { scope: 'col', class: 'col-num', text: '#' }),
-          el('th', { scope: 'col', text: 'Başlangıç' }),
-          el('th', { scope: 'col', text: 'Bitiş' }),
-          el('th', { scope: 'col', text: 'Durum' }),
-          el('th', { scope: 'col', class: 'col-num', text: 'Yeni' }),
-          el('th', { scope: 'col', class: 'col-num', text: 'Kayıp' }),
-          el('th', { scope: 'col', text: 'Not' }),
+  return el('div', {}, [
+    el('div', { class: 'register-scroll' }, [
+      el('table', { class: 'register' }, [
+        el('caption', { class: 'sr-only', text: 'Tarama geçmişi' }),
+        el('thead', {}, [
+          el('tr', {}, [
+            el('th', { scope: 'col', class: 'col-num', text: '#' }),
+            el('th', { scope: 'col', text: 'Başlangıç' }),
+            el('th', { scope: 'col', text: 'Bitiş' }),
+            el('th', { scope: 'col', text: 'Durum' }),
+            el('th', { scope: 'col', class: 'col-num', text: 'Yeni' }),
+            el('th', { scope: 'col', class: 'col-num', text: 'Kayıp' }),
+            el('th', { scope: 'col', text: 'Not' }),
+          ]),
         ]),
+        body,
       ]),
-      body,
     ]),
+    more,
   ]);
 }
 
@@ -656,35 +731,35 @@ $('btn-scan').addEventListener('click', async () => {
     await api.startScan();
     pollScan();
   } catch (err) {
-    if (err.status === 409) {
-      // Already running (started before a reload, or in another tab): follow
-      // that scan rather than report an error about it.
+    // 409: something else is using Instagram. If that is a scan (in another tab,
+    // or in the CLI), follow it rather than report an error about it.
+    if (err.status === 409 && await resumeScanIfRunning()) {
       toast('Bir tarama zaten sürüyor; ilerlemesi burada gösteriliyor.', 'info');
-      $('scan-msg').textContent = 'Takipçi ve takip listeleri çekiliyor…';
-      pollScan();
       return;
     }
-    toast(err.message || 'Tarama başlatılamadı.', 'problem');
     scanUI(false);
+    if (err.status !== 401) toast(err.message || 'Tarama başlatılamadı.', 'problem');
   }
 });
 
 /**
  * A scan takes minutes and runs on the server, so the page can be reloaded or
  * reopened in the middle of one. Pick it up again instead of offering a
- * "Scan now" button the server would refuse with 409.
+ * "Scan now" button the server would refuse with 409. Resolves to whether there
+ * is a scan to follow.
  */
 async function resumeScanIfRunning() {
   let res;
   try {
     res = await api.scanStatus();
   } catch (err) {
-    return; // Not knowing is no reason to show a scan as running.
+    return false; // Not knowing is no reason to show a scan as running.
   }
-  if (res.status !== 'running' || !state.account) return;
+  if (res.status !== 'running' || !state.account) return false;
   scanUI(true);
   $('scan-msg').textContent = 'Takipçi ve takip listeleri çekiliyor…';
   pollScan();
+  return true;
 }
 
 const POLL_MS = 3000;
@@ -711,7 +786,7 @@ function pollScan() {
       failures += 1;
       if (failures < POLL_MAX_FAILURES) { next(); return; }
       stopPolling();
-      toast('Tarama durumu alınamıyor. Sunucu çalışıyor mu? Sayfayı yenilediğinde tarama sürüyorsa yeniden izlenir.', 'problem', 8000);
+      toast('Tarama durumu alınamıyor. Sunucu çalışıyor mu? Sayfayı yenilediğinde tarama sürüyorsa yeniden izlenir.', 'problem');
       return;
     }
     if (run !== state.pollRun) return;
@@ -726,18 +801,17 @@ function pollScan() {
     if (res.status === 'completed') {
       const result = res.result || {};
       if (result.status === 'first_scan') {
-        toast('İlk tarama tamamlandı. Bu liste karşılaştırma zemini oldu; değişiklikler sonraki taramada görünür.', 'done', 8000);
+        toast('İlk tarama tamamlandı. Bu liste karşılaştırma zemini oldu; değişiklikler sonraki taramada görünür.', 'done');
       } else {
         toast(result.message || 'Tarama tamamlandı.', 'done');
       }
-      await loadStats();
-      await loadTab(state.activeTab);
     } else if (res.status === 'error') {
-      toast('Tarama hatası: ' + (res.message || 'bilinmeyen'), 'problem', 8000);
-      // A scan that ended the session (Instagram signed it out) leaves the
-      // server signed out too: the 401 this answers takes the user to sign-in.
-      await loadStats();
+      toast('Tarama hatası: ' + (res.message || 'bilinmeyen'), 'problem');
     }
+    // A scan that ended the session (Instagram signed it out) leaves the server
+    // signed out too: the 401 this answers takes the user to sign-in.
+    await loadStats();
+    if (state.account) await loadTab(state.activeTab);
   }
 
   next();
@@ -753,10 +827,11 @@ function stopPolling() {
 /* ── Confirmation dialog ────────────────────────────────────────────────── */
 const FOCUSABLE = 'button:not(:disabled), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
 
-function askUnfollow(pk, username) {
-  state.pendingUnfollow = { pk, username };
+/** Ask before unfollowing; `done` runs once Instagram has confirmed it. */
+function askUnfollow(person, done) {
+  state.pendingUnfollow = { person, done };
   $('dialog-body').textContent =
-    '@' + username + ' hesabını takip etmeyi bırakacaksın. Bu işlem Instagram üzerinde gerçekleşir ve geri alınması için yeniden takip etmen gerekir.';
+    '@' + person.username + ' hesabını takip etmeyi bırakacaksın. Bu işlem Instagram üzerinde gerçekleşir ve geri alınması için yeniden takip etmen gerekir.';
   openDialog();
 }
 
@@ -803,17 +878,17 @@ $('scrim').addEventListener('click', (event) => {
 
 $('btn-dialog-confirm').addEventListener('click', async () => {
   if (!state.pendingUnfollow) return;
-  const { pk, username } = state.pendingUnfollow;
+  const { person, done } = state.pendingUnfollow;
   const button = $('btn-dialog-confirm');
   setBusy(button, true, 'Bırakılıyor…');
   try {
-    await api.unfollowUser(pk, username);
+    await api.unfollowUser(person.user_pk, person.username);
     closeDialog();
-    toast('@' + username + ' artık takip edilmiyor.', 'done');
+    toast('@' + person.username + ' artık takip edilmiyor.', 'done');
+    done();
     await loadStats();
-    await loadTab(state.activeTab);
   } catch (err) {
-    if (err.status === 401) return; // sessionExpired() has already said so
+    if (err.status === 401) return; // signBackIn() has already said so
     toast(err.message || 'Takip bırakılamadı.', 'problem');
   } finally {
     setBusy(button, false, 'Takibi bırak');
@@ -825,6 +900,7 @@ $('btn-dialog-confirm').addEventListener('click', async () => {
   try {
     const res = await api.authStatus();
     if (res.logged_in && res.account) {
+      if (res.notice) toast(res.notice, 'problem');
       enterApp(res.account);
       return;
     }

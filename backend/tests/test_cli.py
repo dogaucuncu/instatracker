@@ -121,12 +121,63 @@ def test_login_failure_exits_non_zero(monkeypatch):
     assert "Şifre hatalı." in res.output
 
 
+# ── A login that cannot be checked right now is not an ended one ─────────────
+
+def _cannot_reach_instagram(monkeypatch):
+    def load_session():
+        raise ig.InstagramError("Instagram'a ulaşılamadı.")
+    monkeypatch.setattr(ig, "load_session", load_session)
+
+
+@pytest.mark.parametrize("command", [["login"], ["scan"], ["unfollow", "ayse"]])
+def test_without_internet_no_password_is_asked(signed_in, monkeypatch, command):
+    """Regression: without internet `login` asked for the password, and the other
+    commands said that the session had ended."""
+    _cannot_reach_instagram(monkeypatch)
+
+    def ask(*args, **kwargs):
+        raise AssertionError("asked for the username or the password")
+
+    monkeypatch.setattr(cli.Prompt, "ask", ask)
+    monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
+    scans = len(db.get_scan_history(10))
+
+    res = run(*command, input="y\n")
+
+    assert res.exit_code == 1
+    assert "Instagram'a ulaşılamadı." in res.output
+    assert "sona ermiş" not in res.output
+    assert len(db.get_scan_history(10)) == scans       # no scan was started
+
+
+def test_unfollow_says_why_it_failed(signed_in, monkeypatch):
+    monkeypatch.setattr(ig, "load_session", lambda: True)
+
+    def slow_down(pk):
+        raise ig.InstagramError("Birkaç saat hiçbir işlem yapmadan bekleyin.")
+
+    monkeypatch.setattr(ig, "unfollow_user", slow_down)
+    res = run("unfollow", "ayse", input="y\n")
+    assert res.exit_code == 1
+    assert "Birkaç saat hiçbir işlem yapmadan bekleyin." in res.output
+
+
 # ── 3. Reading records needs no network ──────────────────────────────────────
 
 @pytest.mark.parametrize("command", ["unfollowers", "blockers", "deactivated", "new-followers", "stats", "status"])
 def test_reading_commands_never_ask_instagram(signed_in, command):
     res = run(command)
     assert res.exit_code == 0, res.output
+
+
+def test_lists_are_printed_to_the_end(signed_in):
+    """Regression: they stopped at 100 people and called that the total."""
+    with db.transaction():
+        for i in range(120):
+            db.save_event(str(1000 + i), f"kisi{i}", "", None, "new_follower")
+    res = run("new-followers")
+    assert "@kisi0 " in res.output and "@kisi119 " in res.output
+    assert "Toplam: 120 kayıt" in res.output
 
 
 def test_reading_without_a_login_fails(monkeypatch):

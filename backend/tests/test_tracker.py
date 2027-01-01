@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from instagrapi.exceptions import ClientConnectionError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -32,8 +33,19 @@ def scan_env(monkeypatch):
     users = {
         "1": {"pk": "1", "username": "ayse", "full_name": "Ayşe", "profile_pic_url": None},
         "2": {"pk": "2", "username": "mehmet", "full_name": "Mehmet", "profile_pic_url": None},
+        "3": {"pk": "3", "username": "selin", "full_name": "Selin", "profile_pic_url": None},
     }
     state = {"followers": [], "following": []}
+    # The counts on the profile: what the lists hold, unless a test says otherwise.
+    profile = {"counts": None, "requests": 0}
+
+    def get_own_counts():
+        profile["requests"] += 1
+        if profile["counts"] is not None:
+            return profile["counts"]
+        return {"followers": len(state["followers"]), "following": len(state["following"])}
+
+    monkeypatch.setattr(instagram_service, "get_own_counts", get_own_counts)
 
     monkeypatch.setattr(instagram_service, "open_app", lambda: None)
     monkeypatch.setattr(instagram_service, "get_followers",
@@ -68,7 +80,11 @@ def scan_env(monkeypatch):
     def set_confirmation(answer):
         confirm["answer"] = answer
 
+    def set_profile(counts):
+        profile["counts"] = counts
+
     yield type("ScanEnv", (), {
+        "set_profile": staticmethod(set_profile), "profile": profile,
         "db": db, "tracker": tracker, "set_lists": staticmethod(set_lists),
         "flag_for": staticmethod(flag_for), "scan": staticmethod(tracker.run_scan),
         "check_scan_allowed": staticmethod(real_check_scan_allowed),
@@ -202,7 +218,12 @@ def test_still_following_clears_after_unfollowing_on_the_phone(scan_env):
     assert scan_env.flag_for("1") is True
 
 
-def test_empty_following_fetch_is_rejected(scan_env):
+# What a soft-blocked account's profile answers: the real counts, or nothing.
+SOFT_BLOCK = pytest.mark.parametrize("profile", [{"followers": 2, "following": 2}, {}])
+
+
+@SOFT_BLOCK
+def test_empty_following_fetch_is_rejected(scan_env, profile):
     """A soft-blocked account returns 200 with an empty list.
 
     Trusting it would wipe every still_following flag and record a zero
@@ -215,6 +236,7 @@ def test_empty_following_fetch_is_rejected(scan_env):
     assert scan_env.flag_for("1") is True
 
     scan_env.set_lists(["2"], [])
+    scan_env.set_profile(profile)
     with pytest.raises(scan_env.tracker.EmptyFetch):
         scan_env.scan()
 
@@ -222,17 +244,130 @@ def test_empty_following_fetch_is_rejected(scan_env):
     assert scan_env.db.get_dashboard_stats()["following_count"] == 2
 
 
-def test_empty_follower_fetch_does_not_mass_unfollow(scan_env):
+@SOFT_BLOCK
+def test_empty_follower_fetch_does_not_mass_unfollow(scan_env, profile):
     """An empty follower list must not look like everyone unfollowed at once."""
     scan_env.set_lists(["1", "2"], ["1", "2"])
     scan_env.scan()
 
     scan_env.set_lists([], ["1", "2"])
+    scan_env.set_profile(profile)
     with pytest.raises(scan_env.tracker.EmptyFetch):
         scan_env.scan()
 
     assert scan_env.db.get_dashboard_stats()["unfollowed"] == 0
     assert scan_env.db.get_dashboard_stats()["follower_count"] == 2
+
+
+def test_first_scan_does_not_take_an_empty_list_as_its_baseline(scan_env):
+    """Or the next scan would announce every follower as a new one."""
+    scan_env.set_lists([], ["1"])
+    scan_env.set_profile({"followers": 2, "following": 1})
+    with pytest.raises(scan_env.tracker.EmptyFetch):
+        scan_env.scan()
+    assert scan_env.db.get_snapshot_count() == 0
+
+    scan_env.set_profile({"followers": 0, "following": 1})   # really nobody yet
+    assert scan_env.scan()["status"] == "first_scan"
+
+
+def test_emptied_lists_are_believed_if_the_profile_says_zero(scan_env):
+    """Regression: whoever had unfollowed the last person got the same "Instagram
+    returned an empty list" error in every scan from then on."""
+    scan_env.set_lists(["1"], ["1", "2"])
+    scan_env.scan()
+
+    scan_env.set_lists([], [])
+    scan_env.profile["requests"] = 0
+    assert scan_env.scan()["status"] == "completed"
+    assert scan_env.profile["requests"] == 1              # one request settles both lists
+    assert scan_env.scan()["status"] == "completed"
+
+    stats = scan_env.db.get_dashboard_stats()
+    assert (stats["follower_count"], stats["following_count"], stats["unfollowed"]) == (0, 0, 1)
+
+
+def test_short_following_list_clears_nothing(scan_env):
+    """Regression: a following list that came back short was taken as the truth,
+    so "you still follow them" disappeared from people who were still followed."""
+    scan_env.set_lists(["1", "2", "3"], ["1", "2", "3"])
+    scan_env.scan()
+    scan_env.set_lists(["2", "3"], ["1", "2", "3"])       # @ayse left; we still follow her
+    scan_env.scan()
+    assert scan_env.flag_for("1") is True
+
+    # Instagram lists one of the three people we follow, and @mehmet leaves.
+    scan_env.set_lists(["3"], ["3"])
+    scan_env.set_profile({"followers": 1, "following": 3})
+    result = scan_env.scan()
+
+    assert scan_env.flag_for("1") is True
+    assert scan_env.flag_for("2") is True
+    assert scan_env.db.get_dashboard_stats()["following_count"] == 3
+    assert "listesi eksik geldi (1 kişi; profil 3 gösteriyor)" in result["message"]
+
+    # Once the profile agrees, the same list is the truth.
+    scan_env.set_profile({"followers": 1, "following": 1})
+    result = scan_env.scan()
+    assert scan_env.flag_for("1") is False
+    assert scan_env.flag_for("2") is False
+    assert scan_env.db.get_dashboard_stats()["following_count"] == 1
+    assert "eksik" not in result["message"]
+
+
+def test_leaving_again_on_the_same_day_is_recorded(scan_env):
+    """Regression: a second event of one kind for one person was skipped until the
+    next day: the scan said "1 person left" and the list stayed empty for good."""
+    scan_env.set_lists(["1", "2"], [])
+    scan_env.scan()
+    for followers in (["1"], ["1", "2"], ["1"]):          # leaves, returns, leaves again
+        scan_env.set_lists(followers, [])
+        result = scan_env.scan()
+    assert result["lost_followers"] == 1
+    assert [e["username"] for e in _events_of(scan_env.db, "unfollowed")] == ["mehmet"]
+    assert scan_env.db.get_dashboard_stats()["unfollowed"] == 1
+
+    scan_env.set_lists(["1", "2"], [])                     # and returns again
+    scan_env.scan()
+    assert _events_of(scan_env.db, "unfollowed") == []
+    assert len(_events_of(scan_env.db, "new_follower")) == 2
+
+
+def test_nobody_has_two_open_departures(scan_env):
+    """A departure an older version left open for someone who was back long ago."""
+    scan_env.set_lists(["1", "2"], [])
+    scan_env.scan()
+    scan_env.db.save_event("2", "mehmet", "Mehmet", None, "unfollowed")
+
+    scan_env.set_lists(["1"], [])
+    scan_env.scan()
+    assert len(_events_of(scan_env.db, "unfollowed")) == 1
+
+
+def test_scan_without_internet_does_not_start_the_wait(scan_env, monkeypatch):
+    """Nothing was asked of Instagram, so the next scan need not keep its distance."""
+    from services import instagram_service as ig
+
+    def offline():
+        raise ClientConnectionError("ConnectionError HTTPSConnectionPool(host='i.instagram.com')")
+
+    monkeypatch.setattr(scan_env.tracker, "MIN_SCAN_INTERVAL_MINUTES", 20)
+    with monkeypatch.context() as m:
+        m.setattr(ig, "open_app", offline)
+        with pytest.raises(ig.InstagramError, match="İnternet bağlantınızı kontrol edin"):
+            scan_env.scan()
+    last = scan_env.db.get_scan_history(1)[0]
+    assert last["status"] == "offline"
+    assert "ulaşılamadı" in last["error_message"]
+    scan_env.check_scan_allowed()
+
+    # A connection lost halfway: the list was partly fetched, so the wait holds.
+    monkeypatch.setattr(ig, "get_followers", offline)
+    with pytest.raises(ig.InstagramError):
+        scan_env.scan()
+    assert scan_env.db.get_scan_history(1)[0]["status"] == "failed"
+    with pytest.raises(scan_env.tracker.ScanTooSoon):
+        scan_env.check_scan_allowed()
 
 
 def test_scan_cooldown(scan_env, monkeypatch):

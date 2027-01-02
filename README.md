@@ -48,7 +48,7 @@ start.bat dosyasına çift tıklayın.
 `start.bat` otomatik olarak:
 1. uv yoksa bir kez kurar (elle kurmak isterseniz: `winget install astral-sh.uv`)
 2. Python 3.14'ü ve `backend/requirements.txt`'teki **sabit sürümleri** kurar. Bunlar önbelleğe alınır, sonraki açılışlar bir saniyenin altında sürer ve internet gerektirmez
-3. Sunucuyu başlatır ve tarayıcıyı açar
+3. Sunucuyu başlatır; sunucu hazır olunca sayfa tarayıcıda açılır
 
 Norton gibi HTTPS trafiğini yeniden imzalayan bir antivirüs varsa ek ayar gerekmez: `start.bat` uv'ye Windows sertifika deposuna güvenmesini söyler (`UV_SYSTEM_CERTS=1`), sertifika doğrulaması açık kalır.
 
@@ -109,6 +109,7 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8000
 - İki tarama arasında **en az 20 dakika** olmalı (`backend/config.py` → `MIN_SCAN_INTERVAL_MINUTES`). Arka arkaya tam liste çekmek Instagram'ın "Daha Sonra Tekrar Dene" kısıtlamasının en yaygın sebebidir. Bu kural hem web arayüzü hem CLI için geçerlidir.
 - Tarama sunucuda çalışır: sayfayı yenileseniz ya da tarayıcı sekmesini kapatıp yeniden açsanız da devam eder ve arayüz kaldığı yerden izler. `start.bat` penceresini kapatırsanız sunucuyla birlikte tarama da durur; yarıda kalan tarama geçmişte "Hata" olarak görünür ve hiçbir kayıt bırakmaz.
 - Listeden kaybolan her kişi, gerçekten ayrıldığından emin olmak için Instagram'a tek tek sorulur. Bir taramada **en çok 25 kişi** sorgulanır (`MAX_PERSON_CHECKS_PER_SCAN`); kalanlar sonraki taramalarda denetlenir.
+- İlk taramada liste eksik gelirse (profildeki takipçi sayısının çok altında) yine kaydedilir, ama kaç kişinin eksik olduğu söylenir. Eksik kalanlar sonraki taramalarda listeye girince "yeni takipçi" sayılmaz.
 - Liste bir anda olağandışı kısalırsa, profildeki takipçi sayısıyla karşılaştırılır. Liste eksik gelmişse tarama hiçbir şey kaydetmeden durur ve kimse tek tek sorgulanmaz. Takip ettiklerinizin listesi eksik gelirse tarama sürer, ama önceki liste ve "Hâlâ takip ediyorsun" işaretleri korunur.
 - Tarama sürerken takipten çıkma, giriş ve çıkış yapılamaz (aynı anda Instagram'a iki işlem gitmez); tarama bitince tekrar deneyin.
 - Instagram oturumu tarama sırasında sona ererse uygulama giriş ekranına döner; kayıtlarınız yerinde kalır.

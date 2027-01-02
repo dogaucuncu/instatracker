@@ -799,12 +799,7 @@ function pollScan() {
     }
     stopPolling();
     if (res.status === 'completed') {
-      const result = res.result || {};
-      if (result.status === 'first_scan') {
-        toast('İlk tarama tamamlandı. Bu liste karşılaştırma zemini oldu; değişiklikler sonraki taramada görünür.', 'done');
-      } else {
-        toast(result.message || 'Tarama tamamlandı.', 'done');
-      }
+      toast(res.result?.message || 'Tarama tamamlandı.', 'done');
     } else if (res.status === 'error') {
       toast('Tarama hatası: ' + (res.message || 'bilinmeyen'), 'problem');
     }

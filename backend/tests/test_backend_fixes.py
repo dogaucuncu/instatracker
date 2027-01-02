@@ -4,12 +4,16 @@ Run with:  bash .claude/verify.sh  (from the repository root)
 Throwaway SQLite files and a stubbed Instagram layer: no network, no real data.
 """
 import json
+import re
+import socket
 import sys
 import tempfile
 import threading
+import urllib.request
 from pathlib import Path
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -63,6 +67,7 @@ def big_account(data_dir, monkeypatch):
 
     tracker.run_scan()  # baseline
     state["checked"].clear()
+    del state["profile_fetches"]
     return state
 
 
@@ -437,6 +442,7 @@ def test_scan_interrupted_while_saving_stores_nothing(big_account, monkeypatch, 
 
 def test_first_scan_interrupted_leaves_no_half_baseline(data_dir, monkeypatch):
     monkeypatch.setattr(ig, "open_app", lambda: None)
+    monkeypatch.setattr(ig, "get_own_counts", lambda: {"followers": 1, "following": 1})
     monkeypatch.setattr(ig, "get_followers", lambda: [_user("1")])
     monkeypatch.setattr(ig, "get_following", lambda: [_user("2")])
     monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
@@ -448,7 +454,7 @@ def test_first_scan_interrupted_leaves_no_half_baseline(data_dir, monkeypatch):
 
     monkeypatch.setattr(db, "save_following_snapshot", crash)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="kesildi"):
         tracker.run_scan()
     assert db.get_snapshot_count() == 0           # no follower list without its following list
 
@@ -467,7 +473,8 @@ def test_readers_see_the_previous_state_until_commit(data_dir):
 
 # ── Renamed people show under their current name ─────────────────────────────
 
-def test_scan_updates_names_on_past_events(big_account, monkeypatch):
+def test_scan_updates_names_on_past_events(big_account, monkeypatch, caplog):
+    caplog.set_level("INFO")
     big_account["followers"] = [str(i) for i in range(199)]   # #199 leaves
     tracker.run_scan()
     assert _events()[0]["username"] == "kisi199"
@@ -479,6 +486,9 @@ def test_scan_updates_names_on_past_events(big_account, monkeypatch):
     event = _events()[0]
     assert (event["username"], event["full_name"]) == ("yeni_ad", "Yeni Ad")
     assert db.find_people_by_username("yeni_ad")[0]["user_pk"] == "199"
+    # Every scan used to log "Updated names on -1 event(s)".
+    assert [r.message for r in caplog.records if "Updated names" in r.message] == [
+        "[Scan 3] Updated names on 1 event(s)"]
 
 
 def test_username_lookup_rejects_path_characters(monkeypatch):
@@ -491,3 +501,33 @@ def test_username_lookup_rejects_path_characters(monkeypatch):
     monkeypatch.setattr(ig, "_client", Client())
     with pytest.raises(ValueError):
         ig.find_user_by_username("../../x")
+
+
+# ── start.bat ────────────────────────────────────────────────────────────────
+
+def test_the_page_is_opened_once_the_server_answers(data_dir, monkeypatch):
+    """Regression: start.bat opened it after four seconds, while the first run was
+    still installing the packages, so the browser showed an error page."""
+    import main
+
+    start_bat = (Path(__file__).resolve().parents[2] / "start.bat").read_text(encoding="ascii")
+    assert re.findall(r"^set OPEN_PAGE=(\S+)$", start_bat, flags=re.M) == ["http://localhost:8000"]
+
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        page = f"http://localhost:{free.getsockname()[1]}"
+    opened, done = [], threading.Event()
+
+    def browser(url):
+        opened.append((url, urllib.request.urlopen(url, timeout=5).status))
+        done.set()
+
+    monkeypatch.setattr(config, "OPEN_PAGE", page)
+    monkeypatch.setattr(main.webbrowser, "open", browser)
+    server = uvicorn.Server(uvicorn.Config(main.app, port=int(page.rsplit(":", 1)[1]), log_level="warning"))
+    running = threading.Thread(target=server.run)
+    running.start()
+    done.wait(10)
+    server.should_exit = True
+    running.join(10)
+    assert opened == [(page, 200)]

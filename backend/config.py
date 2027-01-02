@@ -31,8 +31,9 @@ def db_path_for(account_pk: str) -> Path:
 SESSION_FILE = DATA_DIR / "session.json"
 
 # Server
-HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", 8000))
+# The page to open in the browser once the server answers; start.bat sets it.
+OPEN_PAGE = os.getenv("OPEN_PAGE")
 
 # Frontend static files
 FRONTEND_DIR = BASE_DIR / "frontend"

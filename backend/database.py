@@ -178,7 +178,8 @@ def init_db():
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 scan_id         INTEGER,
                 taken_at        TEXT NOT NULL,
-                follower_count  INTEGER NOT NULL DEFAULT 0
+                follower_count  INTEGER NOT NULL DEFAULT 0,
+                missing         INTEGER NOT NULL DEFAULT 0  -- see save_follower_snapshot()
             );
 
             -- Individual followers per snapshot
@@ -259,6 +260,13 @@ def init_db():
             conn.execute("ALTER TABLE followers ADD COLUMN assumed INTEGER NOT NULL DEFAULT 0")
             logger.info("followers tablosuna assumed sütunu eklendi")
 
+        # And for follower_snapshots.missing. Whether an older list had come back
+        # short is not known; the usual case is that it had not.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(follower_snapshots)")}
+        if "missing" not in columns:
+            conn.execute("ALTER TABLE follower_snapshots ADD COLUMN missing INTEGER NOT NULL DEFAULT 0")
+            logger.info("follower_snapshots tablosuna missing sütunu eklendi")
+
         # events.window_start: the start of the span an event happened in, kept
         # on the row instead of worked out from old snapshots on every read, so
         # old snapshots can be deleted without losing any event's dates. Rows
@@ -293,26 +301,24 @@ def get_account():
         return dict(row) if row else None
 
 
-def clear_account():
-    with db() as conn:
-        conn.execute("DELETE FROM account")
-
-
 # ── Snapshots ─────────────────────────────────────────────────────────────────
 
 def save_follower_snapshot(scan_id: int, users: list[dict],
-                           assumed_pks: frozenset = frozenset()) -> int:
+                           assumed_pks: frozenset = frozenset(), missing: int = 0) -> int:
     """Save a follower snapshot and return its id.
 
     assumed_pks are people kept in the snapshot without having been observed:
     the listing omitted them and Instagram could not be asked. They stay in so
     the next scan looks at them again, and are flagged so nothing later treats
     that row as a sighting — see the departure window in get_events().
+
+    missing says how many more followers the profile showed, if the first list
+    (or the one that replaced it) came back short; 0 for a complete one.
     """
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO follower_snapshots (scan_id, taken_at, follower_count) VALUES (?,?,?)",
-            (scan_id, utcnow().isoformat(), len(users))
+            "INSERT INTO follower_snapshots (scan_id, taken_at, follower_count, missing) VALUES (?,?,?,?)",
+            (scan_id, utcnow().isoformat(), len(users), missing)
         )
         snapshot_id = _inserted_id(cur)
         conn.executemany(
@@ -365,19 +371,13 @@ def get_latest_follower_snapshot_users() -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_previous_follower_snapshot_users() -> list[dict]:
-    """Return all users from the second-most-recent follower snapshot (for comparison)."""
+def get_latest_follower_snapshot_missing() -> int:
+    """How many followers the most recent list lacks — see save_follower_snapshot()."""
     with db() as conn:
         snap = conn.execute(
-            "SELECT id FROM follower_snapshots ORDER BY id DESC LIMIT 1 OFFSET 1"
+            "SELECT missing FROM follower_snapshots ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        if not snap:
-            return []
-        rows = conn.execute(
-            "SELECT user_pk, username, full_name, profile_pic_url FROM followers WHERE snapshot_id=?",
-            (snap["id"],)
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return snap["missing"] if snap else 0
 
 
 def get_latest_following_snapshot_users() -> list[dict]:
@@ -413,7 +413,7 @@ def sync_usernames() -> int:
              WHERE snapshot_id = (SELECT MAX(id) FROM follower_snapshots)
                AND assumed = 0
         """
-        cur = conn.execute(f"""
+        conn.execute(f"""
             WITH latest AS ({current})
             UPDATE events
                SET username = (SELECT l.username FROM latest l WHERE l.user_pk = events.user_pk LIMIT 1),
@@ -424,7 +424,8 @@ def sync_usernames() -> int:
                    AND (l.username IS NOT events.username OR l.full_name IS NOT events.full_name)
              )
         """)
-        return cur.rowcount
+        # Not rowcount: sqlite3 leaves that at -1 for a statement that starts with WITH.
+        return conn.execute("SELECT changes()").fetchone()[0]
 
 
 def find_people_by_username(username: str) -> list[dict]:

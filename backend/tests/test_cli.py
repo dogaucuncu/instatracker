@@ -192,6 +192,7 @@ def test_scan_error_has_no_traceback_and_is_logged(signed_in, monkeypatch):
     monkeypatch.setattr(ig, "load_session", lambda: True)
     monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
     monkeypatch.setattr(ig, "open_app", lambda: None)
+    monkeypatch.setattr(ig, "get_own_counts", lambda: {"followers": 5, "following": 5})
 
     def short_list():
         raise tracker.IncompleteFetch("Instagram takipçi listesini eksik döndürdü.")
@@ -212,6 +213,7 @@ def test_interrupted_scan_is_not_left_running(signed_in, monkeypatch):
     monkeypatch.setattr(ig, "load_session", lambda: True)
     monkeypatch.setattr(tracker, "check_scan_allowed", lambda: None)
     monkeypatch.setattr(ig, "open_app", lambda: None)
+    monkeypatch.setattr(ig, "get_own_counts", lambda: {"followers": 5, "following": 5})
 
     def ctrl_c():
         raise KeyboardInterrupt

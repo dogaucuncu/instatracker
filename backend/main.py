@@ -1,7 +1,12 @@
 import sys
 import logging
+import socket
+import threading
+import time
+import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Add backend dir to path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -13,6 +18,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 
+import config
 import database as db
 from config import FRONTEND_DIR, APP_NAME, APP_VERSION, PORT
 
@@ -28,6 +34,21 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── Startup ───────────────────────────────────────────────────────────────────
+def _open_when_ready(page: str) -> None:
+    """Open the page as soon as the server answers.
+
+    start.bat cannot know when that is: its first run installs Python and the
+    packages before anything starts.
+    """
+    while True:
+        try:
+            socket.create_connection(("127.0.0.1", urlsplit(page).port or 80), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    webbrowser.open(page)
+
+
 # FastAPI deprecated @app.on_event("startup") in favour of a lifespan handler.
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -35,6 +56,9 @@ async def lifespan(app: FastAPI):
     db.init_db()
     logger.info("Database ready.")
     logger.info("%s v%s started!", APP_NAME, APP_VERSION)
+    if config.OPEN_PAGE:
+        # This runs just before the server starts to listen, so wait elsewhere.
+        threading.Thread(target=_open_when_ready, args=(config.OPEN_PAGE,), daemon=True).start()
     yield
 
 

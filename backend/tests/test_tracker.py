@@ -34,6 +34,8 @@ def scan_env(monkeypatch):
         "1": {"pk": "1", "username": "ayse", "full_name": "Ayşe", "profile_pic_url": None},
         "2": {"pk": "2", "username": "mehmet", "full_name": "Mehmet", "profile_pic_url": None},
         "3": {"pk": "3", "username": "selin", "full_name": "Selin", "profile_pic_url": None},
+        **{str(n): {"pk": str(n), "username": f"kisi{n}", "full_name": "", "profile_pic_url": None}
+           for n in range(4, 20)},
     }
     state = {"followers": [], "following": []}
     # The counts on the profile: what the lists hold, unless a test says otherwise.
@@ -269,6 +271,34 @@ def test_first_scan_does_not_take_an_empty_list_as_its_baseline(scan_env):
 
     scan_env.set_profile({"followers": 0, "following": 1})   # really nobody yet
     assert scan_env.scan()["status"] == "first_scan"
+
+
+@pytest.mark.parametrize("scans", [
+    [(3, 10, 0), (11, 11, 0), (12, 12, 1)],
+    [(3, 10, 0), (6, 10, 0), (10, 10, 0), (11, 11, 1)],
+    [(8, 10, 0), (9, 11, 1), (10, 12, 1)],
+    [(3, 10, 0), (10, None, 0), (11, 11, 0), (12, 12, 1)],
+    [(9, 10, 0), (10, 11, 1)],
+], ids=["short-then-whole", "short-twice", "some-are-never-listed", "unreadable-profile", "short-by-a-few"])
+def test_people_missing_from_the_first_list_are_not_new_followers(scan_env, scans):
+    """Regression: a first list cut from 1,000 to 300 was compared with the next one
+    as if it were whole, which announced 700 "new followers" who had been there all
+    along. Each scan: people in the list, count on the profile, announced as new."""
+    for number, (listed, profile, announced) in enumerate(scans):
+        scan_env.set_lists([str(i) for i in range(1, listed + 1)], [])
+        scan_env.set_profile({} if profile is None else {"followers": profile, "following": 0})
+        result = scan_env.scan()
+        assert result["new_followers"] == announced, number
+        assert ("Liste eksik geldi" in result["message"]) is (number == 0 and listed < 9)
+    assert len(_events_of(scan_env.db, "new_follower")) == sum(s[2] for s in scans)
+
+
+def test_first_scan_asks_the_profile_once_and_tells_of_a_short_following_list(scan_env):
+    scan_env.set_lists(["1", "2"], ["1", "2"])
+    scan_env.set_profile({"followers": 2, "following": 40})
+    message = scan_env.scan()["message"]
+    assert "Takip ettiklerinin listesi eksik geldi (2 kişi; profil 40 gösteriyor)" in message
+    assert scan_env.profile["requests"] == 1
 
 
 def test_emptied_lists_are_believed_if_the_profile_says_zero(scan_env):

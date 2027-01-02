@@ -12,8 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import database  # noqa: E402
 
-# The two tables as the first release created them, before returned_at and
-# assumed existed.
+# The tables as the first release created them, before returned_at, assumed and
+# missing existed.
 OLD_SCHEMA = """
 CREATE TABLE events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_pk TEXT NOT NULL,
@@ -26,6 +26,11 @@ CREATE TABLE followers (
     user_pk TEXT NOT NULL, username TEXT NOT NULL, full_name TEXT,
     profile_pic_url TEXT
 );
+CREATE TABLE follower_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scan_id INTEGER,
+    taken_at TEXT NOT NULL, follower_count INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO follower_snapshots (taken_at, follower_count) VALUES ('2026-06-30T10:00:00', 1);
 INSERT INTO events (user_pk, username, event_type, detected_at)
      VALUES ('1', 'ayse', 'unfollowed', '2026-06-30T10:00:00');
 INSERT INTO followers (snapshot_id, user_pk, username) VALUES (1, '1', 'ayse');
@@ -50,6 +55,7 @@ def test_old_database_gains_the_new_columns(tmp_path, monkeypatch):
     with sqlite3.connect(path) as conn:
         # Rows written before the column existed were real observations.
         assert conn.execute("SELECT assumed FROM followers").fetchone()[0] == 0
+        assert conn.execute("SELECT missing FROM follower_snapshots").fetchone()[0] == 0
         # An old departure is still open, not silently closed by the upgrade.
         assert conn.execute("SELECT returned_at FROM events").fetchone()[0] is None
 

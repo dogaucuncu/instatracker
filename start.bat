@@ -28,12 +28,12 @@ if errorlevel 1 (
 set UV_SYSTEM_CERTS=1
 
 echo [*] Ortam hazirlaniyor (ilk calistirmada bir-iki dakika surebilir)...
-echo [*] Tarayici: http://localhost:8000
+echo [*] Hazir olunca tarayicida acilir: http://localhost:8000
 echo [*] Durdurmak icin: Ctrl+C
 echo.
 
-:: Ilk calistirmada kurulum suresi icin tarayiciyi biraz gec ac
-start /b cmd /c "timeout /t 4 >nul && start http://localhost:8000"
+:: Sayfayi sunucu kendisi acar (backend\main.py): ne zaman hazir oldugunu yalnizca o bilir
+set OPEN_PAGE=http://localhost:8000
 
 cd /d "%~dp0backend"
 uv run --no-project --python 3.14 --with-requirements requirements.txt -- python -m uvicorn main:app --host 127.0.0.1 --port 8000

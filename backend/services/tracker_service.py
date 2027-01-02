@@ -84,6 +84,13 @@ def _reject_empty_fetch(label: str, fetched: list, previous: Optional[list],
     )
 
 
+def _missing(fetched: int, expected: Optional[int]) -> int:
+    """How many people a list lacks if it is well short of the count on the profile, else 0."""
+    if expected is None or fetched >= LISTING_COMPLETE_SHARE * expected:
+        return 0
+    return expected - fetched
+
+
 def run_scan() -> dict:
     """Run one scan while holding the Instagram client (see ig.exclusive).
 
@@ -135,7 +142,7 @@ def _run_scan() -> dict:
     scan_id = db.create_scan()
     events_created = 0
     reached_instagram = False
-    # The counts on the profile, asked for only if a list looks short, and once.
+    # The counts on the profile, asked for in the first scan or if a list looks short, and once.
     profile_counts = cache(ig.get_own_counts)
 
     try:
@@ -144,6 +151,12 @@ def _run_scan() -> dict:
         # request of the session.
         ig.open_app()
         reached_instagram = True
+
+        is_first_scan = db.get_snapshot_count() == 0
+        if is_first_scan:
+            # No earlier list shows whether this one is whole; the profile does.
+            # Asked before the lists: a refusal then costs one request, not all of them.
+            profile_counts()
 
         logger.info("[Scan %d] Fetching followers...", scan_id)
         current_followers = ig.get_followers()
@@ -162,7 +175,6 @@ def _run_scan() -> dict:
         current_following_pks = {u["pk"] for u in current_following}
 
         # ── 2. Load previous snapshot for comparison ───────────────────────
-        is_first_scan = db.get_snapshot_count() == 0
         previous_followers = db.get_latest_follower_snapshot_users()  # Before saving new one
         previous_following = db.get_latest_following_snapshot_users()
 
@@ -180,20 +192,42 @@ def _run_scan() -> dict:
                             lambda: profile_counts().get("following"))
 
         if is_first_scan:
+            # A short list is still a baseline: whoever is in it can be missed from
+            # now on. Refusing it would shut out an account whose profile counts
+            # people that no list shows. But nobody else is a new follower just for
+            # being in the next list, so remember how many it lacks (3c below).
+            missing = _missing(len(current_followers), profile_counts().get("followers"))
+            following_missing = _missing(len(current_following), profile_counts().get("following"))
             # One transaction: the baseline and the finished scan row land together.
             with db.transaction():
-                db.save_follower_snapshot(scan_id, current_followers)
+                db.save_follower_snapshot(scan_id, current_followers, missing=missing)
                 db.save_following_snapshot(scan_id, current_following)
                 db.sync_still_following(current_following_pks)
-                logger.info("[Scan %d] First scan — baseline created, no comparison possible yet.", scan_id)
+                logger.info(
+                    "[Scan %d] First scan — baseline created, no comparison possible yet "
+                    "(the lists lack %d followers and %d followed)", scan_id, missing, following_missing,
+                )
                 db.complete_scan(scan_id, 0, 0)
+            message = ("İlk tarama tamamlandı! Takipçi listesi kaydedildi. "
+                       "Bir sonraki taramada değişiklikler tespit edilecek.")
+            if missing:
+                message += (
+                    f" Liste eksik geldi ({len(current_followers)} kişi; profil "
+                    f"{len(current_followers) + missing} gösteriyor): eksik kalanlar sonraki "
+                    f"taramalarda listeye girince yeni takipçi sayılmayacak."
+                )
+            if following_missing:
+                message += (
+                    f" Takip ettiklerinin listesi eksik geldi ({len(current_following)} kişi; profil "
+                    f"{len(current_following) + following_missing} gösteriyor); sonraki taramada yeniden alınır."
+                )
             return {
                 "scan_id": scan_id,
                 "status": "first_scan",
                 "new_followers": 0,
                 "lost_followers": 0,
                 "events_created": 0,
-                "message": "İlk tarama tamamlandı! Takipçi listesi kaydedildi. Bir sonraki taramada değişiklikler tespit edilecek.",
+                "message": message,
             }
 
         # ── 3. Detect changes ──────────────────────────────────────────────
@@ -231,6 +265,23 @@ def _run_scan() -> dict:
                 "[Scan %d] %d missing, but the list (%d) matches the profile count (%d): "
                 "real departures", scan_id, len(lost_pks), fetched, expected,
             )
+
+        # ── 3c. Was the list we compare with short? ────────────────────────
+        # Only the first list can be (and those that replace it, until one is
+        # whole). People who are in this one just because it is more complete are
+        # not new followers; nothing tells them from those who are, so believe
+        # whichever explains more of them.
+        missing = db.get_latest_follower_snapshot_missing()
+        unannounced = 0
+        if missing:
+            expected = profile_counts().get("followers")
+            if expected is None:
+                filled = len(new_pks)     # cannot tell; the next scan asks again
+            else:
+                filled = missing - _missing(len(current_followers), expected)
+                missing -= filled
+            if 2 * filled > len(new_pks):
+                unannounced, new_pks = len(new_pks), set()
 
         # The same question for the following list, if anyone is missing from it.
         # Nobody is looked up because of this list, so a short one does not stop
@@ -324,7 +375,8 @@ def _run_scan() -> dict:
         # the next scan finds the same changes again instead of a snapshot
         # whose events were never written.
         with db.transaction():
-            db.save_follower_snapshot(scan_id, current_followers + kept, assumed_pks=assumed_pks)
+            db.save_follower_snapshot(scan_id, current_followers + kept,
+                                      assumed_pks=assumed_pks, missing=missing)
             if following_short_of is None:
                 db.save_following_snapshot(scan_id, current_following)
 
@@ -397,6 +449,11 @@ def _run_scan() -> dict:
             db.complete_scan(scan_id, len(new_pks), lost_recorded)
 
         message = summary(lost_recorded, len(new_pks))
+        if unannounced:
+            message += (
+                f" {unannounced} kişi listeye girdi ama önceki liste eksik geldiği için "
+                f"yeni takipçi sayılmadı."
+            )
         if returned:
             message += f" {returned} kişi geri döndüğü için kaydı kapatıldı."
         if unconfirmed:

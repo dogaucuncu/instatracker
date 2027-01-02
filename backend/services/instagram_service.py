@@ -358,10 +358,6 @@ def _new_client() -> HardenedClient:
     return cl
 
 
-def get_client() -> Optional[HardenedClient]:
-    return _client
-
-
 def _activate(cl: HardenedClient) -> None:
     """Make cl the signed-in client and open that account's own database."""
     global _client

@@ -35,4 +35,4 @@ python-multipart==0.0.32
 # so the installed version is exact and auditable like everything else.
 # Pillow 13 needs Python 3.11+, and instagrapi 3.2.x is the line that accepts
 # it (3.1.x requires Pillow<13), so the three move together.
-pillow==13.0.0
+pillow==13.1.0
